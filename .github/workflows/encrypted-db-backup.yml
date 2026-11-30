@@ -20,7 +20,7 @@ jobs:
       - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-16 gnupg awscli
+          sudo apt-get install -y postgresql-client gnupg awscli
 
       - name: Verify required backup secrets are configured
         env:
