@@ -8,4 +8,5 @@ data/
 *.log
 .env*
 !.env.example
-.aistudio/
+
+private-uploads/

@@ -11,12 +11,15 @@
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"import('node:fs').then(fs=>['dist','server.js'].forEach(p=>fs.rmSync(p,{recursive:true,force:true})))\"",
     "lint": "tsc --noEmit",
     "migrate:external": "node scripts/migrate-to-external.ts",
+    "migrate:staging": "node scripts/migrate-to-external.ts --staging",
+    "staging:migrate": "node scripts/staging-migrate.ts",
     "backup:verify": "node scripts/verify-backup-restore.ts",
     "email:test-gmail": "node scripts/test-gmail-delivery.ts",
-    "verify:external": "node scripts/verify-external-readiness.ts"
+    "verify:external": "node scripts/verify-external-readiness.ts",
+    "verify:staging": "node scripts/verify-external-readiness.ts --staging-only"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1178.0",

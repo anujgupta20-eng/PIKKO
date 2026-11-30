@@ -20,7 +20,7 @@ jobs:
       - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client gnupg awscli
+          sudo apt-get install -y postgresql-client-16 gnupg awscli
 
       - name: Verify required backup secrets are configured
         env:
@@ -46,6 +46,42 @@ jobs:
             fi
           done
 
+      - name: Verify PIKKO application tables exist and contain seeded library data before backup
+        env:
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          REQUIRED_TABLES=(
+            parents
+            used_pin_reset_tokens
+            children
+            child_daily_allocations
+            saved_artworks
+            shared_artworks
+            registered_devices
+            revoked_tokens
+            rate_limit_buckets
+            app_config
+            library_illustrations
+            analytics_visitor_sessions
+            analytics_events
+          )
+          for tbl in "${REQUIRED_TABLES[@]}"; do
+            EXISTS="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT to_regclass('public.${tbl}') IS NOT NULL;")"
+            if [ "${EXISTS}" != "t" ]; then
+              echo "Pre-backup check failed: required table public.${tbl} does not exist. Run external migration before creating backups." >&2
+              exit 1
+            fi
+          done
+
+          LIB_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.library_illustrations;")"
+          PARENT_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.parents;")"
+          echo "Pre-backup table verification passed (library_illustrations=${LIB_COUNT}, parents=${PARENT_COUNT})."
+          if [ "${LIB_COUNT}" -lt 1 ]; then
+            echo "Pre-backup check failed: public.library_illustrations has 0 rows (database appears unseeded/unmigrated)." >&2
+            exit 1
+          fi
+
       - name: Create compressed pg_dump and AES-256 encrypted archive
         env:
           MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
@@ -66,6 +102,12 @@ jobs:
             "${MIGRATION_DATABASE_URL}"
 
           test -s "${DUMP_FILE}"
+
+          if ! pg_restore --list "${DUMP_FILE}" | grep -q "TABLE DATA public library_illustrations"; then
+            echo "Dump verification failed: archive does not contain public.library_illustrations table data." >&2
+            rm -f "${DUMP_FILE}"
+            exit 1
+          fi
 
           printf '%s' "${PIKKO_BACKUP_ENCRYPTION_PASSPHRASE}" | gpg \
             --batch \

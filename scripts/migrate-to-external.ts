@@ -1,12 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import { Pool } from 'pg';
-import { readAnalyticsStore } from '../server/analyticsStore.ts';
 import type { PikkoAnalyticsData } from '../server/analyticsStore.ts';
-import { readLibraryStore } from '../server/illustrationFactory.ts';
 import type { PikkoLibraryData } from '../server/illustrationFactory.ts';
 import { B2ObjectStorage, resolveB2ConfigFromEnv } from '../server/storage/objectStorage.ts';
 import type { ObjectStorageAdapter, S3ClientLike } from '../server/storage/objectStorage.ts';
@@ -19,12 +18,25 @@ import type {
 
 dotenv.config({ quiet: true });
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SCHEMA_SQL_PATH = path.resolve(__dirname, '../server/storage/schema.sql');
+
+const VALID_AGE_GROUPS = new Set(['3-4', '5-6', '7-8', '9-10', '11+']);
+const VALID_SUBSCRIPTION_PLANS = new Set(['free', 'basic', 'creative-plus']);
+const VALID_DEVICE_TYPES = new Set(['Desktop', 'Laptop', 'Other']);
+const VALID_DEVICE_STATUSES = new Set(['active', 'revoked', 'selection-required']);
+const VALID_APPROVAL_STATUSES = new Set(['approved', 'pending', 'rejected']);
+const VALID_SOURCES = new Set(['procedural-rie', 'ai-assisted']);
+
 export interface MigrationOptions {
   dataDir?: string;
   backupDir?: string;
   databaseUrl?: string;
+  target?: 'staging' | 'production' | 'default';
   dryRun?: boolean;
   verifyOnly?: boolean;
+  requireTarget?: boolean;
   poolOverride?: PgPoolLike;
   objectStorageOverride?: ObjectStorageAdapter;
   s3ClientOverride?: S3ClientLike;
@@ -32,9 +44,19 @@ export interface MigrationOptions {
 }
 
 export interface MigrationSummary {
+  targetMode: 'staging' | 'production' | 'default';
+  targetDatabaseHost?: string;
   dryRun: boolean;
   verifyOnly: boolean;
   backupPath?: string;
+  sourceFiles: {
+    storePresent: boolean;
+    storeHistoricalContentsUnverified: boolean;
+    storeResolutionNote?: string;
+    libraryPresent: boolean;
+    analyticsPresent: boolean;
+    uploadsDirPresent: boolean;
+  };
   sourceCounts: {
     parents: number;
     children: number;
@@ -46,6 +68,17 @@ export interface MigrationSummary {
     visitorSessions: number;
     analyticsEvents: number;
     privateFiles: number;
+  };
+  dryRunTargetCheck?: {
+    databaseChecked: boolean;
+    databaseReachable: boolean;
+    schemaTablesFound: number;
+    missingSchemaTables: string[];
+    existingRowCounts: Record<string, number>;
+    b2Configured: boolean;
+    b2Reachable: boolean;
+    b2ExistingFiles: number;
+    notes: string[];
   };
   insertedCounts: {
     parents: number;
@@ -63,17 +96,25 @@ export interface MigrationSummary {
   verifiedExistingCounts: {
     parents: number;
     children: number;
+    dailyAllocations: number;
     savedArtworks: number;
     sharedArtworks: number;
     registeredDevices: number;
     libraryIllustrations: number;
+    visitorSessions: number;
+    analyticsEvents: number;
+    adminConfig: number;
+    libraryConfig: number;
     b2AlreadyPresent: number;
   };
   postVerification: {
     compositeOwnershipViolations: number;
+    compositeOwnerFkCount: number;
     sharedLinksVerified: number;
     b2ObjectsVerified: number;
     libraryCount: number;
+    analyticsSessionCount: number;
+    analyticsEventCount: number;
   };
 }
 
@@ -103,34 +144,148 @@ function parseJsonVal<T>(val: unknown, fallback: T): T {
   return val as T;
 }
 
-function readJsonStoreSafe(dataDir: string): PikkoStoreData {
+function sortJsonValue(val: unknown): unknown {
+  if (Array.isArray(val)) {
+    return val.map(sortJsonValue);
+  }
+  if (val && typeof val === 'object') {
+    const record = val as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const next = record[key];
+      if (next !== undefined) {
+        sorted[key] = sortJsonValue(next);
+      }
+    }
+    return sorted;
+  }
+  return val;
+}
+
+function canonicalJson(val: unknown): string {
+  return JSON.stringify(sortJsonValue(val));
+}
+
+function readJsonFileStrict(filePath: string, label: string): Record<string, unknown> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new Error(
+      `Failed to read ${label} at "${filePath}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in ${label} at "${filePath}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid structure in ${label}: expected top-level JSON object.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function readJsonStoreReadOnly(dataDir: string): { store: PikkoStoreData; present: boolean } {
   const storePath = path.resolve(dataDir, 'pikko-store.json');
   if (!fs.existsSync(storePath)) {
     return {
-      parents: [],
-      children: [],
-      savedArtworks: [],
-      sharedArtworks: [],
-      registeredDevices: [],
+      present: false,
+      store: {
+        parents: [],
+        children: [],
+        savedArtworks: [],
+        sharedArtworks: [],
+        registeredDevices: [],
+      },
     };
   }
-  const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Partial<PikkoStoreData>;
+  const parsed = readJsonFileStrict(storePath, 'pikko-store.json') as Partial<PikkoStoreData>;
   return {
-    parents: Array.isArray(parsed.parents) ? parsed.parents : [],
-    children: Array.isArray(parsed.children) ? parsed.children : [],
-    savedArtworks: Array.isArray(parsed.savedArtworks) ? parsed.savedArtworks : [],
-    sharedArtworks: Array.isArray(parsed.sharedArtworks) ? parsed.sharedArtworks : [],
-    registeredDevices: Array.isArray(parsed.registeredDevices) ? parsed.registeredDevices : [],
-    adminConfig:
-      parsed.adminConfig && typeof parsed.adminConfig.passcodeHash === 'string'
-        ? parsed.adminConfig
-        : undefined,
+    present: true,
+    store: {
+      parents: Array.isArray(parsed.parents) ? parsed.parents : [],
+      children: Array.isArray(parsed.children) ? parsed.children : [],
+      savedArtworks: Array.isArray(parsed.savedArtworks) ? parsed.savedArtworks : [],
+      sharedArtworks: Array.isArray(parsed.sharedArtworks) ? parsed.sharedArtworks : [],
+      registeredDevices: Array.isArray(parsed.registeredDevices) ? parsed.registeredDevices : [],
+      adminConfig:
+        parsed.adminConfig && typeof parsed.adminConfig.passcodeHash === 'string'
+          ? parsed.adminConfig
+          : undefined,
+    },
   };
 }
 
-function listPrivateUploadFiles(dataDir: string): { filename: string; fullPath: string; buffer: Buffer; sha256: string; contentType: string }[] {
+function readAnalyticsReadOnly(dataDir: string): { analytics: PikkoAnalyticsData; present: boolean } {
+  const filePath = path.resolve(dataDir, 'pikko-analytics.json');
+  if (!fs.existsSync(filePath)) {
+    return {
+      present: false,
+      analytics: {
+        visitorSessions: [],
+        pageViewEvents: [],
+        registrationEvents: [],
+        signInEvents: [],
+        failedSignInEvents: [],
+      },
+    };
+  }
+  const parsed = readJsonFileStrict(filePath, 'pikko-analytics.json') as Partial<PikkoAnalyticsData>;
+  return {
+    present: true,
+    analytics: {
+      visitorSessions: Array.isArray(parsed.visitorSessions) ? parsed.visitorSessions : [],
+      pageViewEvents: Array.isArray(parsed.pageViewEvents) ? parsed.pageViewEvents : [],
+      registrationEvents: Array.isArray(parsed.registrationEvents) ? parsed.registrationEvents : [],
+      signInEvents: Array.isArray(parsed.signInEvents) ? parsed.signInEvents : [],
+      failedSignInEvents: Array.isArray(parsed.failedSignInEvents) ? parsed.failedSignInEvents : [],
+      lastPrunedAt: typeof parsed.lastPrunedAt === 'string' ? parsed.lastPrunedAt : undefined,
+    },
+  };
+}
+
+function readLibraryReadOnly(dataDir: string): { library: PikkoLibraryData; present: boolean } {
+  const filePath = path.resolve(dataDir, 'pikko-library.json');
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Required local source file is missing: "${filePath}".`);
+  }
+  const parsed = readJsonFileStrict(filePath, 'pikko-library.json') as Partial<PikkoLibraryData>;
+  if (!Array.isArray(parsed.items)) {
+    throw new Error(`Invalid structure in pikko-library.json: "items" must be an array.`);
+  }
+  if (!parsed.categorySettings || typeof parsed.categorySettings !== 'object') {
+    throw new Error(`Invalid structure in pikko-library.json: "categorySettings" must be an object.`);
+  }
+  if (!parsed.factoryConfig || typeof parsed.factoryConfig !== 'object') {
+    throw new Error(`Invalid structure in pikko-library.json: "factoryConfig" must be an object.`);
+  }
+  if (!parsed.metrics || typeof parsed.metrics !== 'object') {
+    throw new Error(`Invalid structure in pikko-library.json: "metrics" must be an object.`);
+  }
+  return {
+    present: true,
+    library: {
+      version: typeof parsed.version === 'number' ? parsed.version : 1,
+      items: parsed.items,
+      categorySettings: parsed.categorySettings,
+      factoryConfig: parsed.factoryConfig,
+      metrics: parsed.metrics,
+    },
+  };
+}
+
+function listPrivateUploadFiles(dataDir: string): {
+  uploadsDirPresent: boolean;
+  files: { filename: string; fullPath: string; buffer: Buffer; sha256: string; contentType: string }[];
+} {
   const uploadsDir = path.resolve(dataDir, 'private-uploads');
-  if (!fs.existsSync(uploadsDir)) return [];
+  if (!fs.existsSync(uploadsDir)) {
+    return { uploadsDirPresent: false, files: [] };
+  }
   const entries = fs.readdirSync(uploadsDir, { withFileTypes: true });
   const files: { filename: string; fullPath: string; buffer: Buffer; sha256: string; contentType: string }[] = [];
   for (const entry of entries) {
@@ -148,14 +303,24 @@ function listPrivateUploadFiles(dataDir: string): { filename: string; fullPath: 
       contentType,
     });
   }
-  return files;
+  return { uploadsDirPresent: true, files };
 }
 
 function createPreMigrationSnapshot(dataDir: string, explicitBackupDir?: string): string {
+  const resolvedDataDir = path.resolve(dataDir);
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backupBase = explicitBackupDir
     ? path.resolve(explicitBackupDir)
-    : path.resolve(path.dirname(path.resolve(dataDir)), '.migration-backups', timestamp);
+    : path.join(os.tmpdir(), 'pikko-migration-backups', timestamp);
+
+  if (
+    backupBase === resolvedDataDir ||
+    backupBase.startsWith(resolvedDataDir + path.sep)
+  ) {
+    throw new Error(
+      `Safety abort: backup snapshot directory "${backupBase}" cannot be inside source data directory "${resolvedDataDir}".`
+    );
+  }
 
   fs.mkdirSync(backupBase, { recursive: true });
   const manifestEntries: { relativePath: string; sizeBytes: number; sha256: string }[] = [];
@@ -174,7 +339,7 @@ function createPreMigrationSnapshot(dataDir: string, explicitBackupDir?: string)
     }
   }
 
-  const privateFiles = listPrivateUploadFiles(dataDir);
+  const { files: privateFiles } = listPrivateUploadFiles(dataDir);
   if (privateFiles.length > 0) {
     const uploadsBackupDir = path.resolve(backupBase, 'private-uploads');
     fs.mkdirSync(uploadsBackupDir, { recursive: true });
@@ -188,24 +353,72 @@ function createPreMigrationSnapshot(dataDir: string, explicitBackupDir?: string)
     }
   }
 
+  const absentFilesUnverified = ['pikko-store.json', 'pikko-analytics.json'].filter(
+    (name) => !fs.existsSync(path.resolve(dataDir, name))
+  );
+
   const manifest = {
     createdAt: new Date().toISOString(),
     sourceDir: path.resolve(dataDir),
     files: manifestEntries,
+    ...(absentFilesUnverified.length > 0 ? { absentFilesUnverified } : {}),
   };
   fs.writeFileSync(path.resolve(backupBase, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
   return backupBase;
 }
 
+function assertNonEmptyString(val: unknown, label: string): void {
+  if (typeof val !== 'string' || val.trim().length === 0) {
+    throw new Error(`Source schema integrity error: ${label} must be a non-empty string.`);
+  }
+}
+
 function validateSourceIntegrity(
   store: PikkoStoreData,
+  library: PikkoLibraryData,
+  analytics: PikkoAnalyticsData,
   privateFiles: { filename: string }[]
 ): void {
-  const parentIds = new Set(store.parents.map((p) => p.id));
+  const parentIds = new Set<string>();
+  const parentEmails = new Set<string>();
+  for (const parent of store.parents) {
+    assertNonEmptyString(parent.id, 'parent.id');
+    assertNonEmptyString(parent.parentName, `parent(${parent.id}).parentName`);
+    assertNonEmptyString(parent.email, `parent(${parent.id}).email`);
+    assertNonEmptyString(parent.passwordHash, `parent(${parent.id}).passwordHash`);
+    assertNonEmptyString(parent.parentConsentAcceptedAt, `parent(${parent.id}).parentConsentAcceptedAt`);
+    assertNonEmptyString(parent.creditsResetDate, `parent(${parent.id}).creditsResetDate`);
+    assertNonEmptyString(parent.createdAt, `parent(${parent.id}).createdAt`);
+    if (!VALID_SUBSCRIPTION_PLANS.has(parent.subscriptionPlan)) {
+      throw new Error(`Source schema integrity error: parent ${parent.id} has invalid subscriptionPlan.`);
+    }
+    if (parentIds.has(parent.id)) {
+      throw new Error(`Source data integrity error: duplicate parent id ${parent.id}.`);
+    }
+    const normEmail = parent.email.trim().toLowerCase();
+    if (parentEmails.has(normEmail)) {
+      throw new Error(`Source data integrity error: duplicate parent email for parent ${parent.id}.`);
+    }
+    parentIds.add(parent.id);
+    parentEmails.add(normEmail);
+  }
+
   const childPairs = new Set<string>();
+  const childIds = new Set<string>();
   const uploadedSet = new Set(privateFiles.map((f) => f.filename));
 
   for (const child of store.children) {
+    assertNonEmptyString(child.id, 'child.id');
+    assertNonEmptyString(child.parentId, `child(${child.id}).parentId`);
+    assertNonEmptyString(child.childName, `child(${child.id}).childName`);
+    assertNonEmptyString(child.createdAt, `child(${child.id}).createdAt`);
+    if (!VALID_AGE_GROUPS.has(child.ageGroup)) {
+      throw new Error(`Source schema integrity error: child ${child.id} has invalid ageGroup.`);
+    }
+    if (childIds.has(child.id)) {
+      throw new Error(`Source data integrity error: duplicate child id ${child.id}.`);
+    }
+    childIds.add(child.id);
     if (!parentIds.has(child.parentId)) {
       throw new Error(
         `Source data integrity error: child ${child.id} references missing parent ${child.parentId}.`
@@ -217,9 +430,25 @@ function validateSourceIntegrity(
         `Source data integrity error: child ${child.id} references missing local avatar file ${child.pictureFile}.`
       );
     }
+    if (child.dailyAllocation) {
+      assertNonEmptyString(child.dailyAllocation.dateKey, `child(${child.id}).dailyAllocation.dateKey`);
+      assertNonEmptyString(child.dailyAllocation.timezone, `child(${child.id}).dailyAllocation.timezone`);
+      if (!Array.isArray(child.dailyAllocation.items)) {
+        throw new Error(`Source schema integrity error: child ${child.id} dailyAllocation.items must be an array.`);
+      }
+    }
   }
 
+  const savedIds = new Set<string>();
   for (const saved of store.savedArtworks) {
+    assertNonEmptyString(saved.id, 'savedArtwork.id');
+    if (savedIds.has(saved.id)) {
+      throw new Error(`Source data integrity error: duplicate saved artwork id ${saved.id}.`);
+    }
+    savedIds.add(saved.id);
+    if (!Array.isArray(saved.actions)) {
+      throw new Error(`Source schema integrity error: saved artwork ${saved.id} actions must be an array.`);
+    }
     if (!childPairs.has(`${saved.parentId}::${saved.childId}`)) {
       throw new Error(
         `Source ownership integrity error: saved artwork ${saved.id} has mismatched parent/child pair (${saved.parentId} / ${saved.childId}).`
@@ -227,7 +456,22 @@ function validateSourceIntegrity(
     }
   }
 
+  const sharedIds = new Set<string>();
+  const shareTokens = new Set<string>();
   for (const shared of store.sharedArtworks) {
+    assertNonEmptyString(shared.id, 'sharedArtwork.id');
+    assertNonEmptyString(shared.shareToken, `sharedArtwork(${shared.id}).shareToken`);
+    if (sharedIds.has(shared.id)) {
+      throw new Error(`Source data integrity error: duplicate shared artwork id ${shared.id}.`);
+    }
+    if (shareTokens.has(shared.shareToken)) {
+      throw new Error(`Source data integrity error: duplicate shareToken for shared artwork ${shared.id}.`);
+    }
+    sharedIds.add(shared.id);
+    shareTokens.add(shared.shareToken);
+    if (!Array.isArray(shared.actions)) {
+      throw new Error(`Source schema integrity error: shared artwork ${shared.id} actions must be an array.`);
+    }
     if (!childPairs.has(`${shared.parentId}::${shared.childId}`)) {
       throw new Error(
         `Source ownership integrity error: shared artwork ${shared.id} has mismatched parent/child pair (${shared.parentId} / ${shared.childId}).`
@@ -235,12 +479,68 @@ function validateSourceIntegrity(
     }
   }
 
+  const deviceIds = new Set<string>();
   for (const dev of store.registeredDevices) {
+    assertNonEmptyString(dev.id, 'registeredDevice.id');
+    assertNonEmptyString(dev.installIdHash, `registeredDevice(${dev.id}).installIdHash`);
+    assertNonEmptyString(dev.deviceName, `registeredDevice(${dev.id}).deviceName`);
+    if (!VALID_DEVICE_TYPES.has(dev.deviceType)) {
+      throw new Error(`Source schema integrity error: device ${dev.id} has invalid deviceType.`);
+    }
+    if (!VALID_DEVICE_STATUSES.has(dev.status)) {
+      throw new Error(`Source schema integrity error: device ${dev.id} has invalid status.`);
+    }
+    if (deviceIds.has(dev.id)) {
+      throw new Error(`Source data integrity error: duplicate device id ${dev.id}.`);
+    }
+    deviceIds.add(dev.id);
     if (!childPairs.has(`${dev.parentId}::${dev.childId}`)) {
       throw new Error(
         `Source ownership integrity error: registered device ${dev.id} has mismatched parent/child pair (${dev.parentId} / ${dev.childId}).`
       );
     }
+  }
+
+  const libIds = new Set<string>();
+  const libFps = new Set<string>();
+  const libGeos = new Set<string>();
+  for (const item of library.items) {
+    assertNonEmptyString(item.imageId, 'library.imageId');
+    assertNonEmptyString(item.fingerprint, `library(${item.imageId}).fingerprint`);
+    assertNonEmptyString(item.geometryHash, `library(${item.imageId}).geometryHash`);
+    if (!VALID_APPROVAL_STATUSES.has(item.approvalStatus)) {
+      throw new Error(`Source schema integrity error: library item ${item.imageId} has invalid approvalStatus.`);
+    }
+    if (!VALID_AGE_GROUPS.has(item.ageComplexity || '5-6')) {
+      throw new Error(`Source schema integrity error: library item ${item.imageId} has invalid ageComplexity.`);
+    }
+    if (!VALID_SOURCES.has(item.source || 'procedural-rie')) {
+      throw new Error(`Source schema integrity error: library item ${item.imageId} has invalid source.`);
+    }
+    if (!Array.isArray(item.regions)) {
+      throw new Error(`Source schema integrity error: library item ${item.imageId} regions must be an array.`);
+    }
+    if (libIds.has(item.imageId)) {
+      throw new Error(`Source data integrity error: duplicate library imageId ${item.imageId}.`);
+    }
+    if (libFps.has(item.fingerprint)) {
+      throw new Error(`Source data integrity error: duplicate library fingerprint for ${item.imageId}.`);
+    }
+    if (libGeos.has(item.geometryHash)) {
+      throw new Error(`Source data integrity error: duplicate library geometryHash for ${item.imageId}.`);
+    }
+    libIds.add(item.imageId);
+    libFps.add(item.fingerprint);
+    libGeos.add(item.geometryHash);
+  }
+
+  const sessionIds = new Set<string>();
+  for (const sess of analytics.visitorSessions) {
+    assertNonEmptyString(sess.sessionId, 'analytics.visitorSession.sessionId');
+    if (sessionIds.has(sess.sessionId)) {
+      throw new Error(`Source data integrity error: duplicate analytics session ${sess.sessionId}.`);
+    }
+    sessionIds.add(sess.sessionId);
   }
 }
 
@@ -262,17 +562,20 @@ function assertFieldsMatch(
   }
 }
 
-async function runSqlMigrationTx(
+async function verifyOrApplyData(
   client: PgClientLike,
   store: PikkoStoreData,
   analytics: PikkoAnalyticsData,
   library: PikkoLibraryData,
-  schemaSql: string
+  schemaSql: string,
+  options: { readOnlyCheck: boolean }
 ): Promise<{
   insertedCounts: MigrationSummary['insertedCounts'];
   verifiedExistingCounts: Omit<MigrationSummary['verifiedExistingCounts'], 'b2AlreadyPresent'>;
 }> {
-  await client.query(schemaSql);
+  if (!options.readOnlyCheck) {
+    await client.query(schemaSql);
+  }
 
   const insertedCounts: MigrationSummary['insertedCounts'] = {
     parents: 0,
@@ -291,10 +594,15 @@ async function runSqlMigrationTx(
   const verifiedExistingCounts = {
     parents: 0,
     children: 0,
+    dailyAllocations: 0,
     savedArtworks: 0,
     sharedArtworks: 0,
     registeredDevices: 0,
     libraryIllustrations: 0,
+    visitorSessions: 0,
+    analyticsEvents: 0,
+    adminConfig: 0,
+    libraryConfig: 0,
   };
 
   // 1. Parents
@@ -322,7 +630,7 @@ async function runSqlMigrationTx(
         { field: 'created_at', incoming: isoNorm(parent.createdAt), existing: isoNorm(existing.created_at) },
       ]);
       verifiedExistingCounts.parents += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO parents (
           id, parent_name, email, password_hash, parent_pin_hash, pin_confirmed,
@@ -381,7 +689,7 @@ async function runSqlMigrationTx(
       insertedCounts.parents += 1;
     }
 
-    if (Array.isArray(parent.usedPinResetTokenHashes) && parent.usedPinResetTokenHashes.length > 0) {
+    if (!options.readOnlyCheck && Array.isArray(parent.usedPinResetTokenHashes) && parent.usedPinResetTokenHashes.length > 0) {
       const existingUsedRes = await client.query(
         'SELECT token_hash FROM used_pin_reset_tokens WHERE parent_id = $1',
         [parent.id]
@@ -390,7 +698,7 @@ async function runSqlMigrationTx(
       for (const tokenHash of parent.usedPinResetTokenHashes) {
         if (!usedSet.has(tokenHash)) {
           await client.query(
-            'INSERT INTO used_pin_reset_tokens (parent_id, token_hash) VALUES ($1, $2)',
+            'INSERT INTO used_pin_reset_tokens (parent_id, token_hash) VALUES ($1, $2) ON CONFLICT (parent_id, token_hash) DO NOTHING',
             [parent.id, tokenHash]
           );
           insertedCounts.usedPinTokens += 1;
@@ -418,7 +726,7 @@ async function runSqlMigrationTx(
         { field: 'created_at', incoming: isoNorm(child.createdAt), existing: isoNorm(existing.created_at) },
       ]);
       verifiedExistingCounts.children += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO children (
           id, parent_id, child_name, age_group, picture_file, picture_mime,
@@ -450,8 +758,14 @@ async function runSqlMigrationTx(
         assertFieldsMatch('child_daily_allocations', pairKey, [
           { field: 'date_key', incoming: child.dailyAllocation.dateKey, existing: String(existingDaily.date_key) },
           { field: 'timezone', incoming: child.dailyAllocation.timezone, existing: String(existingDaily.timezone) },
+          {
+            field: 'items',
+            incoming: canonicalJson(child.dailyAllocation.items || []),
+            existing: canonicalJson(parseJsonVal(existingDaily.items, [])),
+          },
         ]);
-      } else {
+        verifiedExistingCounts.dailyAllocations += 1;
+      } else if (!options.readOnlyCheck) {
         await client.query(
           `INSERT INTO child_daily_allocations (
             parent_id, child_id, date_key, timezone, items, accessed_image_ids
@@ -484,7 +798,7 @@ async function runSqlMigrationTx(
         { field: 'updated_at', incoming: isoNorm(saved.updatedAt), existing: isoNorm(existing.updated_at) },
       ]);
       verifiedExistingCounts.savedArtworks += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO saved_artworks (
           id, parent_id, child_id, title, image_id, category_id, variant_seed, actions, created_at, updated_at
@@ -526,7 +840,7 @@ async function runSqlMigrationTx(
         { field: 'external_share_enabled', incoming: Boolean(shared.externalShareEnabled), existing: Boolean(existing.external_share_enabled) },
       ]);
       verifiedExistingCounts.sharedArtworks += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO shared_artworks (
           id, parent_id, child_id, title, image_id, category_id, category_label,
@@ -565,7 +879,7 @@ async function runSqlMigrationTx(
         { field: 'session_version', incoming: dev.sessionVersion, existing: Number(existing.session_version) },
       ]);
       verifiedExistingCounts.registeredDevices += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO registered_devices (
           id, parent_id, child_id, install_id_hash, device_name, device_type,
@@ -592,7 +906,7 @@ async function runSqlMigrationTx(
     }
   }
 
-  // 6. Admin Config & Library Config
+  // 6. Admin Config & Library Config (canonical JSONB comparison so PostgreSQL key reordering never causes false failures)
   if (store.adminConfig?.passcodeHash) {
     const adminRes = await client.query(
       "SELECT config_value FROM app_config WHERE config_key = 'admin_config'"
@@ -602,7 +916,8 @@ async function runSqlMigrationTx(
       assertFieldsMatch('app_config', 'admin_config', [
         { field: 'passcodeHash', incoming: store.adminConfig.passcodeHash, existing: existingAdmin.passcodeHash || '' },
       ]);
-    } else {
+      verifiedExistingCounts.adminConfig += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         "INSERT INTO app_config (config_key, config_value, updated_at) VALUES ('admin_config', $1::jsonb, NOW())",
         [JSON.stringify(store.adminConfig)]
@@ -623,9 +938,19 @@ async function runSqlMigrationTx(
     const existingCfg = parseJsonVal<Record<string, unknown>>(libCfgRes.rows[0].config_value, {});
     assertFieldsMatch('app_config', 'library_config', [
       { field: 'version', incoming: Number(incomingLibCfg.version), existing: Number(existingCfg.version) },
-      { field: 'factoryConfig', incoming: JSON.stringify(incomingLibCfg.factoryConfig), existing: JSON.stringify(existingCfg.factoryConfig || {}) },
+      {
+        field: 'factoryConfig',
+        incoming: canonicalJson(incomingLibCfg.factoryConfig),
+        existing: canonicalJson(existingCfg.factoryConfig || {}),
+      },
+      {
+        field: 'categorySettings',
+        incoming: canonicalJson(incomingLibCfg.categorySettings),
+        existing: canonicalJson(existingCfg.categorySettings || {}),
+      },
     ]);
-  } else {
+    verifiedExistingCounts.libraryConfig += 1;
+  } else if (!options.readOnlyCheck) {
     await client.query(
       "INSERT INTO app_config (config_key, config_value, updated_at) VALUES ('library_config', $1::jsonb, NOW())",
       [JSON.stringify(incomingLibCfg)]
@@ -660,7 +985,7 @@ async function runSqlMigrationTx(
         { field: 'approval_status', incoming: item.approvalStatus, existing: String(existing.approval_status) },
       ]);
       verifiedExistingCounts.libraryIllustrations += 1;
-    } else {
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO library_illustrations (
           image_id, subject_key, variant_seed, fingerprint, geometry_hash,
@@ -717,7 +1042,8 @@ async function runSqlMigrationTx(
         { field: 'day_key', incoming: sess.dayKey, existing: String(existing.day_key) },
         { field: 'page_view_count', incoming: sess.pageViewCount, existing: Number(existing.page_view_count) },
       ]);
-    } else {
+      verifiedExistingCounts.visitorSessions += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO analytics_visitor_sessions (
           session_id, visitor_id, first_seen_at, last_seen_at, day_key,
@@ -756,7 +1082,8 @@ async function runSqlMigrationTx(
         { field: 'event_type', incoming: 'page_view', existing: String(existing.event_type) },
         { field: 'day_key', incoming: pv.dayKey, existing: String(existing.day_key) },
       ]);
-    } else {
+      verifiedExistingCounts.analyticsEvents += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO analytics_events (
           id, event_type, day_key, occurred_at, visitor_id, session_id, page,
@@ -788,7 +1115,8 @@ async function runSqlMigrationTx(
         { field: 'event_type', incoming: 'registration', existing: String(existing.event_type) },
         { field: 'day_key', incoming: reg.dayKey, existing: String(existing.day_key) },
       ]);
-    } else {
+      verifiedExistingCounts.analyticsEvents += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO analytics_events (
           id, event_type, day_key, occurred_at, parent_id, country_code, country_name, initial_plan
@@ -814,7 +1142,8 @@ async function runSqlMigrationTx(
         { field: 'event_type', incoming: 'sign_in', existing: String(existing.event_type) },
         { field: 'day_key', incoming: si.dayKey, existing: String(existing.day_key) },
       ]);
-    } else {
+      verifiedExistingCounts.analyticsEvents += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO analytics_events (
           id, event_type, day_key, occurred_at, parent_id, session_id,
@@ -844,7 +1173,8 @@ async function runSqlMigrationTx(
         { field: 'event_type', incoming: 'failed_sign_in', existing: String(existing.event_type) },
         { field: 'day_key', incoming: fsEv.dayKey, existing: String(existing.day_key) },
       ]);
-    } else {
+      verifiedExistingCounts.analyticsEvents += 1;
+    } else if (!options.readOnlyCheck) {
       await client.query(
         `INSERT INTO analytics_events (
           id, event_type, day_key, occurred_at, email_masked, reason,
@@ -868,11 +1198,28 @@ async function runSqlMigrationTx(
   return { insertedCounts, verifiedExistingCounts };
 }
 
+const REQUIRED_SCHEMA_TABLES = [
+  'parents',
+  'used_pin_reset_tokens',
+  'children',
+  'child_daily_allocations',
+  'saved_artworks',
+  'shared_artworks',
+  'registered_devices',
+  'revoked_tokens',
+  'rate_limit_buckets',
+  'app_config',
+  'library_illustrations',
+  'analytics_visitor_sessions',
+  'analytics_events',
+] as const;
+
 async function verifyExternalTarget(
   pool: PgPoolLike,
-  objectStorage: ObjectStorageAdapter,
+  objectStorage: ObjectStorageAdapter | null,
   store: PikkoStoreData,
   library: PikkoLibraryData,
+  analytics: PikkoAnalyticsData,
   privateFiles: { filename: string; buffer: Buffer; sha256: string }[]
 ): Promise<MigrationSummary['postVerification']> {
   const tables = [
@@ -892,6 +1239,30 @@ async function verifyExternalTarget(
         throw new Error(`Post-migration verification failed: "${tbl.name}" is missing expected record "${id}".`);
       }
     }
+  }
+
+  // Verify app_config library_config exists
+  const cfgRes = await pool.query("SELECT config_key FROM app_config WHERE config_key = 'library_config'");
+  if (cfgRes.rows.length === 0) {
+    throw new Error('Post-migration verification failed: "app_config" is missing "library_config".');
+  }
+
+  // Verify all 4 composite ownership FK constraints exist
+  const fkRes = await pool.query(
+    `SELECT constraint_name FROM information_schema.table_constraints
+     WHERE table_schema = 'public' AND constraint_type = 'FOREIGN KEY'
+       AND constraint_name IN (
+         'fk_child_daily_owner',
+         'fk_saved_artworks_owner',
+         'fk_shared_artworks_owner',
+         'fk_registered_devices_owner'
+       )`
+  );
+  const compositeOwnerFkCount = fkRes.rows.length;
+  if (compositeOwnerFkCount !== 4) {
+    throw new Error(
+      `Post-migration verification failed: expected 4 composite ownership foreign keys, found ${compositeOwnerFkCount}.`
+    );
   }
 
   // Verify composite parent_id + child_id ownership joins return 0 violations
@@ -924,28 +1295,155 @@ async function verifyExternalTarget(
     sharedLinksVerified += 1;
   }
 
-  // Verify library illustrations count
   const libCountRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM library_illustrations');
   const libraryCount = Number(libCountRes.rows[0]?.cnt || 0);
+  const sessCountRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM analytics_visitor_sessions');
+  const analyticsSessionCount = Number(sessCountRes.rows[0]?.cnt || 0);
+  const evCountRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM analytics_events');
+  const analyticsEventCount = Number(evCountRes.rows[0]?.cnt || 0);
+
+  if (analyticsSessionCount < analytics.visitorSessions.length) {
+    throw new Error('Post-migration verification failed: analytics_visitor_sessions count is below source count.');
+  }
+
+  const expectedTotalEvents =
+    analytics.pageViewEvents.length +
+    analytics.registrationEvents.length +
+    analytics.signInEvents.length +
+    analytics.failedSignInEvents.length;
+  if (analyticsEventCount < expectedTotalEvents) {
+    throw new Error('Post-migration verification failed: analytics_events count is below source count.');
+  }
 
   // Verify private objects in B2
   let b2ObjectsVerified = 0;
-  for (const file of privateFiles) {
-    const head = await objectStorage.headObject(file.filename);
-    if (!head.exists || head.sizeBytes !== file.buffer.length || (head.sha256 && head.sha256 !== file.sha256)) {
-      throw new Error(
-        `Post-migration B2 verification failed for object "${file.filename}".`
-      );
+  if (privateFiles.length > 0) {
+    if (!objectStorage) {
+      throw new Error('Post-migration verification failed: private local upload files exist but B2 object storage is not configured.');
     }
-    b2ObjectsVerified += 1;
+    for (const file of privateFiles) {
+      const head = await objectStorage.headObject(file.filename);
+      if (!head.exists || head.sizeBytes !== file.buffer.length || (head.sha256 && head.sha256 !== file.sha256)) {
+        throw new Error(
+          `Post-migration B2 verification failed for object "${file.filename}".`
+        );
+      }
+      b2ObjectsVerified += 1;
+    }
   }
 
   return {
     compositeOwnershipViolations: violations,
+    compositeOwnerFkCount,
     sharedLinksVerified,
     b2ObjectsVerified,
     libraryCount,
+    analyticsSessionCount,
+    analyticsEventCount,
   };
+}
+
+function tryCreateB2Storage(
+  options: MigrationOptions,
+  env: NodeJS.ProcessEnv,
+  required: boolean
+): ObjectStorageAdapter | null {
+  if (options.objectStorageOverride) return options.objectStorageOverride;
+  try {
+    return new B2ObjectStorage(resolveB2ConfigFromEnv(env), options.s3ClientOverride);
+  } catch (err) {
+    if (required) throw err;
+    return null;
+  }
+}
+
+export function normalizeDbSignature(rawUrl: string): {
+  sanitizedHost: string;
+  endpointSignature: string;
+  isPoolerHost: boolean;
+} {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const unpooledHost = host.replace(/-pooler\./i, '.');
+    const port = parsed.port || '5432';
+    return {
+      sanitizedHost: host,
+      endpointSignature: `${unpooledHost}:${port}${parsed.pathname}`,
+      isPoolerHost: host.includes('-pooler.'),
+    };
+  } catch {
+    return {
+      sanitizedHost: 'custom-target',
+      endpointSignature: rawUrl.trim(),
+      isPoolerHost: rawUrl.includes('-pooler.'),
+    };
+  }
+}
+
+function resolveMigrationDatabaseTarget(
+  options: MigrationOptions,
+  env: NodeJS.ProcessEnv
+): {
+  targetMode: 'staging' | 'production' | 'default';
+  dbUrl: string;
+  sanitizedHost?: string;
+} {
+  const targetMode: 'staging' | 'production' | 'default' = options.target || 'default';
+
+  if (targetMode === 'staging') {
+    const dbUrl = (
+      options.databaseUrl ||
+      env.STAGING_DATABASE_URL ||
+      env.VERIFY_RESTORE_DATABASE_URL ||
+      ''
+    ).trim();
+
+    if (!dbUrl) {
+      return { targetMode, dbUrl: '' };
+    }
+
+    const sig = normalizeDbSignature(dbUrl);
+    if (sig.isPoolerHost) {
+      throw new Error(
+        'Staging target validation failed: STAGING_DATABASE_URL / VERIFY_RESTORE_DATABASE_URL must be a DIRECT (unpooled) Neon connection string for pikko-restore-test (do not use a -pooler host).'
+      );
+    }
+
+    for (const prodVar of ['MIGRATION_DATABASE_URL', 'DATABASE_URL'] as const) {
+      const prodRaw = (env[prodVar] || '').trim();
+      if (!prodRaw) continue;
+      const prodSig = normalizeDbSignature(prodRaw);
+      if (prodSig.endpointSignature === sig.endpointSignature) {
+        throw new Error(
+          `Safety abort: staging target matches production ${prodVar} (${sig.sanitizedHost}). Staging migration is strictly restricted to the isolated pikko-restore-test branch.`
+        );
+      }
+    }
+
+    return { targetMode, dbUrl, sanitizedHost: sig.sanitizedHost };
+  }
+
+  const dbUrl = (options.databaseUrl || env.MIGRATION_DATABASE_URL || env.DATABASE_URL || '').trim();
+  if (!dbUrl) {
+    return { targetMode, dbUrl: '' };
+  }
+
+  const sig = normalizeDbSignature(dbUrl);
+  if (targetMode === 'production') {
+    for (const stagingVar of ['STAGING_DATABASE_URL', 'VERIFY_RESTORE_DATABASE_URL'] as const) {
+      const stRaw = (env[stagingVar] || '').trim();
+      if (!stRaw) continue;
+      const stSig = normalizeDbSignature(stRaw);
+      if (stSig.endpointSignature === sig.endpointSignature) {
+        throw new Error(
+          `Safety abort: production target matches ${stagingVar} (${sig.sanitizedHost}). Verify MIGRATION_DATABASE_URL before running production migration.`
+        );
+      }
+    }
+  }
+
+  return { targetMode, dbUrl, sanitizedHost: sig.sanitizedHost };
 }
 
 export async function runExternalMigration(options: MigrationOptions = {}): Promise<MigrationSummary> {
@@ -954,12 +1452,25 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
   const dryRun = Boolean(options.dryRun);
   const verifyOnly = Boolean(options.verifyOnly);
 
-  const store = readJsonStoreSafe(dataDir);
-  const analytics = readAnalyticsStore(dataDir);
-  const library = readLibraryStore(dataDir);
-  const privateFiles = listPrivateUploadFiles(dataDir);
+  const { store, present: storePresent } = readJsonStoreReadOnly(dataDir);
+  const { analytics, present: analyticsPresent } = readAnalyticsReadOnly(dataDir);
+  const { library, present: libraryPresent } = readLibraryReadOnly(dataDir);
+  const { uploadsDirPresent, files: privateFiles } = listPrivateUploadFiles(dataDir);
 
-  validateSourceIntegrity(store, privateFiles);
+  validateSourceIntegrity(store, library, analytics, privateFiles);
+
+  const storeResolutionNote = !storePresent
+    ? 'pikko-store.json is absent on disk; represented in-memory as an empty store without modifying ./data/. Historical parent registrations, saved artwork, or admin passcode records prior to this run are unverified.'
+    : undefined;
+
+  const sourceFiles = {
+    storePresent,
+    storeHistoricalContentsUnverified: !storePresent,
+    ...(storeResolutionNote ? { storeResolutionNote } : {}),
+    libraryPresent,
+    analyticsPresent,
+    uploadsDirPresent,
+  };
 
   const sourceCounts: MigrationSummary['sourceCounts'] = {
     parents: store.parents.length,
@@ -978,16 +1489,226 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
     privateFiles: privateFiles.length,
   };
 
-  const backupPath = !dryRun && !verifyOnly ? createPreMigrationSnapshot(dataDir, options.backupDir) : undefined;
+  const emptyInserted: MigrationSummary['insertedCounts'] = {
+    parents: 0,
+    usedPinTokens: 0,
+    children: 0,
+    dailyAllocations: 0,
+    savedArtworks: 0,
+    sharedArtworks: 0,
+    registeredDevices: 0,
+    libraryIllustrations: 0,
+    visitorSessions: 0,
+    analyticsEvents: 0,
+    b2Uploaded: 0,
+  };
 
-  const dbUrl = (options.databaseUrl || env.MIGRATION_DATABASE_URL || env.DATABASE_URL || '').trim();
-  if (!options.poolOverride && !dbUrl) {
-    throw new Error('MIGRATION_DATABASE_URL (or DATABASE_URL) is required to run migration.');
+  const emptyExisting: MigrationSummary['verifiedExistingCounts'] = {
+    parents: 0,
+    children: 0,
+    dailyAllocations: 0,
+    savedArtworks: 0,
+    sharedArtworks: 0,
+    registeredDevices: 0,
+    libraryIllustrations: 0,
+    visitorSessions: 0,
+    analyticsEvents: 0,
+    adminConfig: 0,
+    libraryConfig: 0,
+    b2AlreadyPresent: 0,
+  };
+
+  const emptyPostVerification: MigrationSummary['postVerification'] = {
+    compositeOwnershipViolations: 0,
+    compositeOwnerFkCount: 0,
+    sharedLinksVerified: 0,
+    b2ObjectsVerified: 0,
+    libraryCount: 0,
+    analyticsSessionCount: 0,
+    analyticsEventCount: 0,
+  };
+
+  const { targetMode, dbUrl, sanitizedHost } = resolveMigrationDatabaseTarget(options, env);
+
+  if (dryRun) {
+    const notes: string[] = [];
+    if (storeResolutionNote) {
+      notes.push(storeResolutionNote);
+    }
+    if (library.items.length === 0) {
+      notes.push(
+        'pikko-library.json currently contains 0 items; schema & library_config will migrate cleanly, and initializeAndSeedLibraryAsync will populate baseline RIE illustrations on first app startup against PostgreSQL.'
+      );
+    }
+    const b2Required = privateFiles.length > 0 && Boolean(options.requireTarget);
+    const objectStorage = tryCreateB2Storage(options, env, b2Required);
+
+    if (!options.poolOverride && !dbUrl) {
+      if (options.requireTarget) {
+        throw new Error(
+          targetMode === 'staging'
+            ? 'VERIFY_RESTORE_DATABASE_URL (or STAGING_DATABASE_URL) is required for staging migration.'
+            : 'MIGRATION_DATABASE_URL (or DATABASE_URL) is required when --require-target is passed.'
+        );
+      }
+      notes.push(
+        targetMode === 'staging'
+          ? 'VERIFY_RESTORE_DATABASE_URL / STAGING_DATABASE_URL not set; skipped live staging database read-only check.'
+          : 'MIGRATION_DATABASE_URL / DATABASE_URL not set; skipped live database read-only check.'
+      );
+      if (!objectStorage) {
+        notes.push(
+          privateFiles.length === 0
+            ? 'Backblaze B2 not configured (optional when 0 local private-uploads files exist).'
+            : 'Backblaze B2 environment variables not set; skipped live B2 read-only check.'
+        );
+      }
+      return {
+        targetMode,
+        targetDatabaseHost: sanitizedHost,
+        dryRun: true,
+        verifyOnly: false,
+        sourceFiles,
+        sourceCounts,
+        dryRunTargetCheck: {
+          databaseChecked: false,
+          databaseReachable: false,
+          schemaTablesFound: 0,
+          missingSchemaTables: [...REQUIRED_SCHEMA_TABLES],
+          existingRowCounts: {},
+          b2Configured: Boolean(objectStorage),
+          b2Reachable: false,
+          b2ExistingFiles: 0,
+          notes,
+        },
+        insertedCounts: emptyInserted,
+        verifiedExistingCounts: emptyExisting,
+        postVerification: emptyPostVerification,
+      };
+    }
+
+    const pool: PgPoolLike =
+      options.poolOverride ||
+      new Pool({
+        connectionString: dbUrl,
+        max: 2,
+        connectionTimeoutMillis: 15_000,
+      });
+    const shouldClosePool = !options.poolOverride;
+
+    let databaseReachable = false;
+    let schemaTablesFound = 0;
+    let missingSchemaTables: string[] = [...REQUIRED_SCHEMA_TABLES];
+    const existingRowCounts: Record<string, number> = {};
+    let verifiedExistingCounts = { ...emptyExisting };
+    let b2Reachable = false;
+    let b2ExistingFiles = 0;
+
+    try {
+      await pool.query('SELECT 1 AS ok');
+      databaseReachable = true;
+
+      const tblRes = await pool.query(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
+      );
+      const foundSet = new Set(tblRes.rows.map((r) => String(r.table_name)));
+      const foundRequired = REQUIRED_SCHEMA_TABLES.filter((t) => foundSet.has(t));
+      schemaTablesFound = foundRequired.length;
+      missingSchemaTables = REQUIRED_SCHEMA_TABLES.filter((t) => !foundSet.has(t));
+
+      for (const tbl of foundRequired) {
+        const cntRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM ${tbl}`);
+        existingRowCounts[tbl] = Number(cntRes.rows[0]?.cnt || 0);
+      }
+
+      if (missingSchemaTables.length === 0) {
+        const client = await pool.connect();
+        try {
+          const checkRes = await verifyOrApplyData(client, store, analytics, library, '', {
+            readOnlyCheck: true,
+          });
+          verifiedExistingCounts = {
+            ...checkRes.verifiedExistingCounts,
+            b2AlreadyPresent: 0,
+          };
+        } finally {
+          client.release();
+        }
+      } else {
+        notes.push(
+          `Target database currently has ${schemaTablesFound}/${REQUIRED_SCHEMA_TABLES.length} PIKKO schema tables; live migration will initialize missing tables cleanly.`
+        );
+      }
+
+      if (objectStorage && privateFiles.length > 0) {
+        for (const file of privateFiles) {
+          const head = await objectStorage.headObject(file.filename);
+          if (head.exists) {
+            if (head.sizeBytes !== file.buffer.length || (head.sha256 && head.sha256 !== file.sha256)) {
+              throw new Error(
+                `Dry-run conflict: object storage discrepancy for key "${file.filename}" (size/SHA-256 mismatch).`
+              );
+            }
+            b2ExistingFiles += 1;
+          }
+        }
+        b2Reachable = true;
+      } else if (objectStorage) {
+        b2Reachable = true;
+        notes.push('0 local private-uploads files present; no B2 avatar uploads needed.');
+      } else {
+        notes.push(
+          privateFiles.length === 0
+            ? '0 local private-uploads files present; Backblaze B2 credentials are not required.'
+            : 'Backblaze B2 environment variables not set; skipped live B2 read-only check.'
+        );
+      }
+
+      verifiedExistingCounts.b2AlreadyPresent = b2ExistingFiles;
+
+      return {
+        targetMode,
+        targetDatabaseHost: sanitizedHost,
+        dryRun: true,
+        verifyOnly: false,
+        sourceFiles,
+        sourceCounts,
+        dryRunTargetCheck: {
+          databaseChecked: true,
+          databaseReachable,
+          schemaTablesFound,
+          missingSchemaTables,
+          existingRowCounts,
+          b2Configured: Boolean(objectStorage),
+          b2Reachable,
+          b2ExistingFiles,
+          notes,
+        },
+        insertedCounts: emptyInserted,
+        verifiedExistingCounts,
+        postVerification: emptyPostVerification,
+      };
+    } finally {
+      if (shouldClosePool) {
+        await pool.end();
+      }
+    }
   }
 
-  const objectStorage: ObjectStorageAdapter =
-    options.objectStorageOverride ||
-    new B2ObjectStorage(resolveB2ConfigFromEnv(env), options.s3ClientOverride);
+  if (!options.poolOverride && !dbUrl) {
+    throw new Error(
+      targetMode === 'staging'
+        ? 'VERIFY_RESTORE_DATABASE_URL (or STAGING_DATABASE_URL) is required for staging migration or --verify-only.'
+        : 'MIGRATION_DATABASE_URL (or DATABASE_URL) is required to run migration or --verify-only.'
+    );
+  }
+
+  const requireB2 =
+    targetMode === 'staging'
+      ? privateFiles.length > 0
+      : privateFiles.length > 0 || (env.OBJECT_STORAGE_PROVIDER || '').trim().toLowerCase() === 'b2';
+  const objectStorage = tryCreateB2Storage(options, env, requireB2);
+  const backupPath = !verifyOnly ? createPreMigrationSnapshot(dataDir, options.backupDir) : undefined;
 
   const pool: PgPoolLike =
     options.poolOverride ||
@@ -999,84 +1720,42 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
   const shouldClosePool = !options.poolOverride;
 
   try {
-    if (dryRun) {
-      return {
-        dryRun: true,
-        verifyOnly: false,
-        sourceCounts,
-        insertedCounts: {
-          parents: 0,
-          usedPinTokens: 0,
-          children: 0,
-          dailyAllocations: 0,
-          savedArtworks: 0,
-          sharedArtworks: 0,
-          registeredDevices: 0,
-          libraryIllustrations: 0,
-          visitorSessions: 0,
-          analyticsEvents: 0,
-          b2Uploaded: 0,
-        },
-        verifiedExistingCounts: {
-          parents: 0,
-          children: 0,
-          savedArtworks: 0,
-          sharedArtworks: 0,
-          registeredDevices: 0,
-          libraryIllustrations: 0,
-          b2AlreadyPresent: 0,
-        },
-        postVerification: {
-          compositeOwnershipViolations: 0,
-          sharedLinksVerified: 0,
-          b2ObjectsVerified: 0,
-          libraryCount: 0,
-        },
-      };
-    }
-
     if (verifyOnly) {
       const postVerification = await verifyExternalTarget(
         pool,
         objectStorage,
         store,
         library,
+        analytics,
         privateFiles
       );
       return {
+        targetMode,
+        targetDatabaseHost: sanitizedHost,
         dryRun: false,
         verifyOnly: true,
+        sourceFiles,
         sourceCounts,
-        insertedCounts: {
-          parents: 0,
-          usedPinTokens: 0,
-          children: 0,
-          dailyAllocations: 0,
-          savedArtworks: 0,
-          sharedArtworks: 0,
-          registeredDevices: 0,
-          libraryIllustrations: 0,
-          visitorSessions: 0,
-          analyticsEvents: 0,
-          b2Uploaded: 0,
-        },
+        insertedCounts: emptyInserted,
         verifiedExistingCounts: {
           parents: store.parents.length,
           children: store.children.length,
+          dailyAllocations: sourceCounts.dailyAllocations,
           savedArtworks: store.savedArtworks.length,
           sharedArtworks: store.sharedArtworks.length,
           registeredDevices: store.registeredDevices.length,
           libraryIllustrations: library.items.length,
+          visitorSessions: analytics.visitorSessions.length,
+          analyticsEvents: sourceCounts.analyticsEvents,
+          adminConfig: store.adminConfig?.passcodeHash ? 1 : 0,
+          libraryConfig: 1,
           b2AlreadyPresent: privateFiles.length,
         },
         postVerification,
       };
     }
 
-    const schemaSql = fs.readFileSync(
-      path.resolve(process.cwd(), 'server/storage/schema.sql'),
-      'utf8'
-    );
+    const schemaSql = fs.readFileSync(SCHEMA_SQL_PATH, 'utf8');
 
     const client = await pool.connect();
     let txResult: {
@@ -1085,7 +1764,9 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
     };
     try {
       await client.query('BEGIN');
-      txResult = await runSqlMigrationTx(client, store, analytics, library, schemaSql);
+      txResult = await verifyOrApplyData(client, store, analytics, library, schemaSql, {
+        readOnlyCheck: false,
+      });
       await client.query('COMMIT');
     } catch (err) {
       try {
@@ -1101,32 +1782,37 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
     // Upload private-uploads/* to Backblaze B2 with SHA-256 verification
     let b2Uploaded = 0;
     let b2AlreadyPresent = 0;
-    for (const file of privateFiles) {
-      const head = await objectStorage.headObject(file.filename);
-      if (head.exists) {
-        if (head.sizeBytes !== file.buffer.length || (head.sha256 && head.sha256 !== file.sha256)) {
-          throw new Error(
-            `Migration aborted: object storage discrepancy for key "${file.filename}" (size/SHA-256 mismatch).`
-          );
+    if (privateFiles.length > 0) {
+      if (!objectStorage) {
+        throw new Error('Backblaze B2 object storage credentials are required to upload local private avatar files.');
+      }
+      for (const file of privateFiles) {
+        const head = await objectStorage.headObject(file.filename);
+        if (head.exists) {
+          if (head.sizeBytes !== file.buffer.length || (head.sha256 && head.sha256 !== file.sha256)) {
+            throw new Error(
+              `Migration aborted: object storage discrepancy for key "${file.filename}" (size/SHA-256 mismatch).`
+            );
+          }
+          b2AlreadyPresent += 1;
+        } else {
+          await objectStorage.putObject({
+            objectKey: file.filename,
+            buffer: file.buffer,
+            contentType: file.contentType,
+          });
+          const verifyHead = await objectStorage.headObject(file.filename);
+          if (
+            !verifyHead.exists ||
+            verifyHead.sizeBytes !== file.buffer.length ||
+            (verifyHead.sha256 && verifyHead.sha256 !== file.sha256)
+          ) {
+            throw new Error(
+              `Migration aborted: uploaded B2 object "${file.filename}" failed post-upload integrity verification.`
+            );
+          }
+          b2Uploaded += 1;
         }
-        b2AlreadyPresent += 1;
-      } else {
-        await objectStorage.putObject({
-          objectKey: file.filename,
-          buffer: file.buffer,
-          contentType: file.contentType,
-        });
-        const verifyHead = await objectStorage.headObject(file.filename);
-        if (
-          !verifyHead.exists ||
-          verifyHead.sizeBytes !== file.buffer.length ||
-          (verifyHead.sha256 && verifyHead.sha256 !== file.sha256)
-        ) {
-          throw new Error(
-            `Migration aborted: uploaded B2 object "${file.filename}" failed post-upload integrity verification.`
-          );
-        }
-        b2Uploaded += 1;
       }
     }
 
@@ -1136,13 +1822,17 @@ export async function runExternalMigration(options: MigrationOptions = {}): Prom
       objectStorage,
       store,
       library,
+      analytics,
       privateFiles
     );
 
     return {
+      targetMode,
+      targetDatabaseHost: sanitizedHost,
       dryRun: false,
       verifyOnly: false,
       backupPath,
+      sourceFiles,
       sourceCounts,
       insertedCounts: txResult.insertedCounts,
       verifiedExistingCounts: {
@@ -1164,11 +1854,16 @@ async function main(): Promise<void> {
   let backupDir: string | undefined;
   let dryRun = false;
   let verifyOnly = false;
+  let requireTarget = false;
+  let target: 'staging' | 'production' | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--dry-run') dryRun = true;
     else if (arg === '--verify-only') verifyOnly = true;
+    else if (arg === '--require-target') requireTarget = true;
+    else if (arg === '--staging') target = 'staging';
+    else if (arg === '--production') target = 'production';
     else if (arg === '--data-dir' && args[i + 1]) {
       dataDir = args[i + 1];
       i += 1;
@@ -1181,8 +1876,10 @@ async function main(): Promise<void> {
   const summary = await runExternalMigration({
     dataDir,
     backupDir,
+    target,
     dryRun,
     verifyOnly,
+    requireTarget,
   });
 
   console.log(JSON.stringify(summary, null, 2));

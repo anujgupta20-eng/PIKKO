@@ -7,6 +7,7 @@ import { HeadBucketCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/clie
 import dotenv from 'dotenv';
 import { Pool } from 'pg';
 import { GMAIL_TOKEN_URL, PIKKO_CONTACT_EMAIL, getEmailConfigStatus } from '../server/emailService.ts';
+import { normalizeDbSignature } from './migrate-to-external.ts';
 
 dotenv.config({ quiet: true });
 
@@ -59,6 +60,7 @@ const SENSITIVE_VAR_NAMES = new Set<string>([
   'DATABASE_URL',
   'MIGRATION_DATABASE_URL',
   'VERIFY_RESTORE_DATABASE_URL',
+  'STAGING_DATABASE_URL',
   'B2_KEY_ID',
   'B2_APP_KEY',
   'B2_BACKUP_KEY_ID',
@@ -88,7 +90,7 @@ function normalizeB2Endpoint(raw: string): string {
 
 function commandExists(cmd: string): boolean {
   try {
-    execFileSync('which', [cmd], { stdio: 'ignore' });
+    execFileSync(cmd, ['--version'], { stdio: 'ignore' });
     return true;
   } catch {
     return false;
@@ -158,6 +160,138 @@ function checkEnvVars(env: NodeJS.ProcessEnv, includeBackupEnv: boolean): Readin
   };
 }
 
+const STAGING_B2_VARS = ['B2_ENDPOINT', 'B2_REGION', 'B2_BUCKET_NAME', 'B2_KEY_ID', 'B2_APP_KEY'] as const;
+
+const STAGING_OPTIONAL_IGNORED_VARS = [
+  'DATABASE_URL',
+  'MIGRATION_DATABASE_URL',
+  'GMAIL_CLIENT_ID',
+  'GMAIL_CLIENT_SECRET',
+  'GMAIL_REFRESH_TOKEN',
+  'PIKKO_SESSION_SECRET',
+  'PIKKO_ADMIN_PASSCODE',
+  'B2_BACKUP_BUCKET_NAME',
+  'B2_BACKUP_ENDPOINT',
+  'B2_BACKUP_REGION',
+  'B2_BACKUP_KEY_ID',
+  'B2_BACKUP_APP_KEY',
+  'PIKKO_BACKUP_ENCRYPTION_PASSPHRASE',
+] as const;
+
+function resolveStagingUrl(env: NodeJS.ProcessEnv): { activeVar: string | null; url: string } {
+  const stagingVal = (env.STAGING_DATABASE_URL || '').trim();
+  if (stagingVal) return { activeVar: 'STAGING_DATABASE_URL', url: stagingVal };
+  const verifyVal = (env.VERIFY_RESTORE_DATABASE_URL || '').trim();
+  if (verifyVal) return { activeVar: 'VERIFY_RESTORE_DATABASE_URL', url: verifyVal };
+  return { activeVar: null, url: '' };
+}
+
+function checkStagingEnvVars(env: NodeJS.ProcessEnv, privateUploadFiles: number): ReadinessCheckResult {
+  const { activeVar, url } = resolveStagingUrl(env);
+  const stagingPresence = {
+    STAGING_DATABASE_URL: maskPresence('STAGING_DATABASE_URL', env),
+    VERIFY_RESTORE_DATABASE_URL: maskPresence('VERIFY_RESTORE_DATABASE_URL', env),
+  };
+
+  const b2Presence: Record<string, string> = {};
+  const missingB2: string[] = [];
+  for (const key of STAGING_B2_VARS) {
+    b2Presence[key] = maskPresence(key, env);
+    if (!(env[key] || '').trim()) {
+      missingB2.push(key);
+    }
+  }
+
+  const baseDetails = {
+    activeStagingVar: activeVar,
+    stagingPresence,
+    privateUploadFiles,
+    b2RequiredForStaging: privateUploadFiles > 0,
+    b2Presence,
+    notRequiredForStaging: [...STAGING_OPTIONAL_IGNORED_VARS],
+  };
+
+  if (!url) {
+    return {
+      id: 'staging-env-vars',
+      category: 'env',
+      status: 'BLOCKED',
+      summary:
+        'Missing staging Neon URL: set VERIFY_RESTORE_DATABASE_URL (or STAGING_DATABASE_URL) to the direct (unpooled) pikko-restore-test connection string.',
+      details: {
+        ...baseDetails,
+        missingRequiredForStaging: ['VERIFY_RESTORE_DATABASE_URL'],
+        ...(privateUploadFiles > 0 && missingB2.length > 0 ? { missingB2Vars: missingB2 } : {}),
+      },
+    };
+  }
+
+  if (!/^postgres(ql)?:\/\//i.test(url)) {
+    return {
+      id: 'staging-env-vars',
+      category: 'env',
+      status: 'FAIL',
+      summary: `${activeVar} must start with postgres:// or postgresql://.`,
+      details: baseDetails,
+    };
+  }
+
+  const sig = normalizeDbSignature(url);
+  if (sig.isPoolerHost) {
+    return {
+      id: 'staging-env-vars',
+      category: 'env',
+      status: 'FAIL',
+      summary: `${activeVar} must use the DIRECT (unpooled) Neon connection string for pikko-restore-test, not a -pooler host.`,
+      details: { ...baseDetails, targetHost: sig.sanitizedHost },
+    };
+  }
+
+  for (const prodVar of ['MIGRATION_DATABASE_URL', 'DATABASE_URL'] as const) {
+    const prodRaw = (env[prodVar] || '').trim();
+    if (!prodRaw) continue;
+    const prodSig = normalizeDbSignature(prodRaw);
+    if (prodSig.endpointSignature === sig.endpointSignature) {
+      return {
+        id: 'staging-env-vars',
+        category: 'env',
+        status: 'FAIL',
+        summary: `Safety abort: ${activeVar} matches production ${prodVar} (${sig.sanitizedHost}). Staging must strictly target the isolated pikko-restore-test branch.`,
+        details: { ...baseDetails, targetHost: sig.sanitizedHost },
+      };
+    }
+  }
+
+  if (privateUploadFiles > 0 && missingB2.length > 0) {
+    return {
+      id: 'staging-env-vars',
+      category: 'env',
+      status: 'BLOCKED',
+      summary: `Detected ${privateUploadFiles} local file(s) in data/private-uploads/; missing ${missingB2.length} required B2 variable(s).`,
+      details: {
+        ...baseDetails,
+        targetHost: sig.sanitizedHost,
+        missingB2Vars: missingB2,
+      },
+    };
+  }
+
+  return {
+    id: 'staging-env-vars',
+    category: 'env',
+    status: 'PASS',
+    summary: `Staging environment ready (${activeVar} targets direct host ${sig.sanitizedHost}; ${
+      privateUploadFiles > 0
+        ? `B2 configured for ${privateUploadFiles} private upload file(s)`
+        : '0 local private-uploads files so B2/Gmail/backup/production vars are not required'
+    }).`,
+    details: {
+      ...baseDetails,
+      targetHost: sig.sanitizedHost,
+    },
+  };
+}
+
 function checkRenderConfig(rootDir: string): ReadinessCheckResult {
   const renderPath = path.resolve(rootDir, 'render.yaml');
   if (!fs.existsSync(renderPath)) {
@@ -174,7 +308,7 @@ function checkRenderConfig(rootDir: string): ReadinessCheckResult {
     'type: web',
     'runtime: node',
     'plan: free',
-    'buildCommand: npm install && npm run build',
+    'buildCommand: npm install --legacy-peer-deps && npm run build',
     'startCommand: NODE_ENV=production node server.ts',
     'healthCheckPath: /api/health',
     'key: NODE_ENV',
@@ -216,6 +350,7 @@ function checkRenderConfig(rootDir: string): ReadinessCheckResult {
 
 function checkGitHubBackupWorkflow(rootDir: string): ReadinessCheckResult {
   const wfPath = path.resolve(rootDir, '.github/workflows/encrypted-db-backup.yml');
+  const restoreWfPath = path.resolve(rootDir, '.github/workflows/restore-test.yml');
   if (!fs.existsSync(wfPath)) {
     return {
       id: 'github-backup-workflow',
@@ -224,22 +359,53 @@ function checkGitHubBackupWorkflow(rootDir: string): ReadinessCheckResult {
       summary: 'Missing .github/workflows/encrypted-db-backup.yml.',
     };
   }
+  if (!fs.existsSync(restoreWfPath)) {
+    return {
+      id: 'github-backup-workflow',
+      category: 'github-backup',
+      status: 'FAIL',
+      summary: 'Missing .github/workflows/restore-test.yml.',
+    };
+  }
 
   const raw = fs.readFileSync(wfPath, 'utf8');
+  const restoreRaw = fs.readFileSync(restoreWfPath, 'utf8');
   const missingSecrets = BACKUP_REQUIRED_VARS.filter((s) => !raw.includes(`secrets.${s}`));
   const hasSchedule = raw.includes("cron: '0 3 * * *'");
   const hasDispatch = raw.includes('workflow_dispatch:');
   const hasAes256 = raw.includes('--cipher-algo AES256');
   const hasRoundTripCheck = raw.includes('sha256sum') && raw.includes('--decrypt');
+  const hasPreBackupSchemaCheck =
+    raw.includes("to_regclass('public.${tbl}')") && raw.includes('library_illustrations');
+  const restoreHasIsolatedSecret =
+    restoreRaw.includes('secrets.VERIFY_RESTORE_DATABASE_URL') &&
+    restoreRaw.includes('verify-backup-restore.ts');
   const gpgInstalled = commandExists('gpg');
 
-  if (missingSecrets.length > 0 || !hasSchedule || !hasDispatch || !hasAes256 || !hasRoundTripCheck) {
+  if (
+    missingSecrets.length > 0 ||
+    !hasSchedule ||
+    !hasDispatch ||
+    !hasAes256 ||
+    !hasRoundTripCheck ||
+    !hasPreBackupSchemaCheck ||
+    !restoreHasIsolatedSecret
+  ) {
     return {
       id: 'github-backup-workflow',
       category: 'github-backup',
       status: 'FAIL',
-      summary: 'Backup workflow is missing required secrets or encryption/verification steps.',
-      details: { missingSecrets, hasSchedule, hasDispatch, hasAes256, hasRoundTripCheck, gpgInstalled },
+      summary: 'GitHub Actions backup/restore workflows are missing required secrets, pre-backup schema checks, or isolated restore verification.',
+      details: {
+        missingSecrets,
+        hasSchedule,
+        hasDispatch,
+        hasAes256,
+        hasRoundTripCheck,
+        hasPreBackupSchemaCheck,
+        restoreHasIsolatedSecret,
+        gpgInstalled,
+      },
     };
   }
 
@@ -247,9 +413,10 @@ function checkGitHubBackupWorkflow(rootDir: string): ReadinessCheckResult {
     id: 'github-backup-workflow',
     category: 'github-backup',
     status: 'PASS',
-    summary: 'GitHub Actions encrypted backup workflow matches all 7 required secrets and AES-256 verification.',
+    summary: 'GitHub Actions encrypted backup and isolated restore workflows match required secrets, pre-backup table guards, and AES-256 verification.',
     details: {
-      requiredGitHubSecrets: [...BACKUP_REQUIRED_VARS],
+      requiredBackupSecrets: [...BACKUP_REQUIRED_VARS],
+      requiredRestoreTestSecrets: ['VERIFY_RESTORE_DATABASE_URL', 'PIKKO_BACKUP_ENCRYPTION_PASSPHRASE', 'B2_BACKUP_*'],
       scheduleUtc: '0 3 * * *',
       retentionCount: 30,
       localGpgInstalled: gpgInstalled,
@@ -260,28 +427,69 @@ function checkGitHubBackupWorkflow(rootDir: string): ReadinessCheckResult {
 
 function checkLocalDataBaseline(rootDir: string, env: NodeJS.ProcessEnv): ReadinessCheckResult {
   const dataDir = path.resolve(rootDir, env.PIKKO_DATA_DIR || './data');
-  const expectedFiles = ['pikko-store.json', 'pikko-analytics.json', 'pikko-library.json'];
-  const summary: Record<string, unknown> = { dataDir, files: {} };
+  const requiredFiles = ['pikko-library.json'] as const;
+  const optionalFiles = ['pikko-store.json', 'pikko-analytics.json'] as const;
+  const summary: Record<string, unknown> = {
+    dataDir,
+    files: {},
+    storeHistoricalContentsUnverified: false,
+  };
   const fileMap = summary.files as Record<string, unknown>;
+  let storeMissing = false;
 
-  for (const name of expectedFiles) {
+  for (const name of [...requiredFiles, ...optionalFiles]) {
     const full = path.join(dataDir, name);
+    const isRequired = (requiredFiles as readonly string[]).includes(name);
     if (!fs.existsSync(full)) {
+      if (isRequired) {
+        return {
+          id: 'local-data-baseline',
+          category: 'data',
+          status: 'FAIL',
+          summary: `Required local baseline file missing: ${full}`,
+        };
+      }
+      if (name === 'pikko-store.json') {
+        storeMissing = true;
+        summary.storeHistoricalContentsUnverified = true;
+        fileMap[name] = {
+          present: false,
+          optional: true,
+          historicalContentsUnverified: true,
+          note: 'pikko-store.json is absent on disk; treated as an empty in-memory store without modifying ./data/. Previous local parent registrations or saved artworks cannot be verified or ruled out from this directory.',
+        };
+      } else {
+        fileMap[name] = { present: false, optional: true };
+      }
+      continue;
+    }
+
+    const buf = fs.readFileSync(full);
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    let parsed: Record<string, unknown>;
+    try {
+      const rawParsed: unknown = JSON.parse(buf.toString('utf8'));
+      if (!rawParsed || typeof rawParsed !== 'object' || Array.isArray(rawParsed)) {
+        throw new Error('expected top-level JSON object');
+      }
+      parsed = rawParsed as Record<string, unknown>;
+    } catch (err) {
       return {
         id: 'local-data-baseline',
         category: 'data',
         status: 'FAIL',
-        summary: `Required local baseline file missing: ${full}`,
+        summary: `Invalid JSON in ${name}: ${err instanceof Error ? err.message : String(err)}`,
+        details: { dataDir, file: full },
       };
     }
-    const buf = fs.readFileSync(full);
-    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-    const parsed = JSON.parse(buf.toString('utf8')) as Record<string, unknown>;
+
     fileMap[name] = {
+      present: true,
       sizeBytes: buf.length,
       sha256,
       ...(name === 'pikko-store.json'
         ? {
+            historicalContentsUnverified: false,
             parents: Array.isArray(parsed.parents) ? parsed.parents.length : 0,
             children: Array.isArray(parsed.children) ? parsed.children.length : 0,
             savedArtworks: Array.isArray(parsed.savedArtworks) ? parsed.savedArtworks.length : 0,
@@ -300,6 +508,17 @@ function checkLocalDataBaseline(rootDir: string, env: NodeJS.ProcessEnv): Readin
     ? fs.readdirSync(uploadsDir, { withFileTypes: true }).filter((e) => e.isFile()).length
     : 0;
   summary.privateUploadFiles = privateFiles;
+
+  if (storeMissing) {
+    return {
+      id: 'local-data-baseline',
+      category: 'data',
+      status: 'WARN',
+      summary:
+        'Local ./data/ inspected read-only without modification; pikko-store.json is absent on disk (represented as an empty in-memory store; historical contents unverified).',
+      details: summary,
+    };
+  }
 
   return {
     id: 'local-data-baseline',
@@ -343,11 +562,18 @@ async function checkDatabaseConnectivity(env: NodeJS.ProcessEnv): Promise<Readin
       const fkRes = await pool.query(
         "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type = 'FOREIGN KEY' AND constraint_name LIKE 'fk_%'"
       );
+      const tableNames = new Set(tablesRes.rows.map((r) => String(r.table_name)));
+      let libraryIllustrationsCount: number | null = null;
+      if (tableNames.has('library_illustrations')) {
+        const libCntRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM library_illustrations');
+        libraryIllustrationsCount = Number(libCntRes.rows[0]?.cnt || 0);
+      }
       details[entry.label] = {
         connected: Number(pingRes.rows[0]?.ok) === 1,
         databaseName: pingRes.rows[0]?.db_name,
         publicTableCount: tablesRes.rows.length,
         compositeOwnerFkCount: fkRes.rows.length,
+        libraryIllustrationsCount,
       };
     } catch (err) {
       return {
@@ -381,6 +607,99 @@ async function checkDatabaseConnectivity(env: NodeJS.ProcessEnv): Promise<Readin
     summary: 'Neon PostgreSQL pooled and direct connections succeeded (read-only).',
     details,
   };
+}
+
+async function checkStagingDatabaseConnectivity(env: NodeJS.ProcessEnv): Promise<ReadinessCheckResult> {
+  const { activeVar, url } = resolveStagingUrl(env);
+  if (!url) {
+    return {
+      id: 'neon-staging-database',
+      category: 'database',
+      status: 'BLOCKED',
+      summary: 'Skipped live Neon staging check: VERIFY_RESTORE_DATABASE_URL (or STAGING_DATABASE_URL) is not set.',
+    };
+  }
+
+  if (!/^postgres(ql)?:\/\//i.test(url)) {
+    return {
+      id: 'neon-staging-database',
+      category: 'database',
+      status: 'FAIL',
+      summary: `${activeVar} is not a valid PostgreSQL connection string.`,
+    };
+  }
+
+  const sig = normalizeDbSignature(url);
+  if (sig.isPoolerHost) {
+    return {
+      id: 'neon-staging-database',
+      category: 'database',
+      status: 'FAIL',
+      summary: `Refused live connection: ${activeVar} uses a -pooler host instead of the direct pikko-restore-test connection string.`,
+      details: { targetHost: sig.sanitizedHost },
+    };
+  }
+
+  for (const prodVar of ['MIGRATION_DATABASE_URL', 'DATABASE_URL'] as const) {
+    const prodRaw = (env[prodVar] || '').trim();
+    if (!prodRaw) continue;
+    const prodSig = normalizeDbSignature(prodRaw);
+    if (prodSig.endpointSignature === sig.endpointSignature) {
+      return {
+        id: 'neon-staging-database',
+        category: 'database',
+        status: 'FAIL',
+        summary: `Refused live connection: ${activeVar} matches production ${prodVar} (${sig.sanitizedHost}).`,
+        details: { targetHost: sig.sanitizedHost },
+      };
+    }
+  }
+
+  const pool = new Pool({ connectionString: url, max: 1, connectionTimeoutMillis: 12_000 });
+  try {
+    const pingRes = await pool.query('SELECT 1 AS ok, current_database() AS db_name');
+    const tablesRes = await pool.query(
+      "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
+    );
+    const fkRes = await pool.query(
+      "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = 'public' AND constraint_type = 'FOREIGN KEY' AND constraint_name LIKE 'fk_%'"
+    );
+    const tableNames = new Set(tablesRes.rows.map((r) => String(r.table_name)));
+    let libraryIllustrationsCount: number | null = null;
+    if (tableNames.has('library_illustrations')) {
+      const libCntRes = await pool.query('SELECT COUNT(*)::int AS cnt FROM library_illustrations');
+      libraryIllustrationsCount = Number(libCntRes.rows[0]?.cnt || 0);
+    }
+    return {
+      id: 'neon-staging-database',
+      category: 'database',
+      status: 'PASS',
+      summary: `Connected read-only to isolated Neon staging host ${sig.sanitizedHost} (${tablesRes.rows.length} public table(s) currently present).`,
+      details: {
+        activeStagingVar: activeVar,
+        targetHost: sig.sanitizedHost,
+        directUrlAvoidsPoolerHost: !sig.isPoolerHost,
+        requiresSsl: url.includes('sslmode=require'),
+        connected: Number(pingRes.rows[0]?.ok) === 1,
+        databaseName: pingRes.rows[0]?.db_name,
+        publicTableCount: tablesRes.rows.length,
+        compositeOwnerFkCount: fkRes.rows.length,
+        libraryIllustrationsCount,
+      },
+    };
+  } catch (err) {
+    return {
+      id: 'neon-staging-database',
+      category: 'database',
+      status: 'FAIL',
+      summary: `Neon PostgreSQL staging connection failed (${sig.sanitizedHost}): ${
+        err instanceof Error ? err.message : 'connection error'
+      }`,
+      details: { activeStagingVar: activeVar, targetHost: sig.sanitizedHost },
+    };
+  } finally {
+    await pool.end().catch(() => undefined);
+  }
 }
 
 async function checkB2Access(env: NodeJS.ProcessEnv): Promise<ReadinessCheckResult> {
@@ -537,22 +856,47 @@ export async function runExternalReadinessChecks(options: {
   rootDir?: string;
   env?: NodeJS.ProcessEnv;
   localOnly?: boolean;
+  stagingOnly?: boolean;
   includeBackupEnv?: boolean;
 } = {}) {
   const rootDir = path.resolve(options.rootDir || process.cwd());
   const env = options.env || process.env;
+  const stagingOnly = Boolean(options.stagingOnly);
+
+  const baselineCheck = checkLocalDataBaseline(rootDir, env);
+  const privateUploadFiles = Number(
+    (baselineCheck.details as { privateUploadFiles?: number } | undefined)?.privateUploadFiles || 0
+  );
 
   const checks: ReadinessCheckResult[] = [
-    checkLocalDataBaseline(rootDir, env),
+    baselineCheck,
     checkRenderConfig(rootDir),
     checkGitHubBackupWorkflow(rootDir),
-    checkEnvVars(env, Boolean(options.includeBackupEnv)),
+    stagingOnly
+      ? checkStagingEnvVars(env, privateUploadFiles)
+      : checkEnvVars(env, Boolean(options.includeBackupEnv)),
   ];
 
   if (!options.localOnly) {
-    checks.push(await checkDatabaseConnectivity(env));
-    checks.push(await checkB2Access(env));
-    checks.push(await checkGmailRefresh(env));
+    if (stagingOnly) {
+      checks.push(await checkStagingDatabaseConnectivity(env));
+      const allB2VarsSet = STAGING_B2_VARS.every((k) => Boolean((env[k] || '').trim()));
+      if (privateUploadFiles > 0 || allB2VarsSet) {
+        checks.push(await checkB2Access(env));
+      } else {
+        checks.push({
+          id: 'backblaze-b2',
+          category: 'b2',
+          status: 'PASS',
+          summary: 'Skipped live B2 check for staging: 0 local private-uploads files present (B2 not required).',
+          details: { privateUploadFiles: 0, requiredForStaging: false },
+        });
+      }
+    } else {
+      checks.push(await checkDatabaseConnectivity(env));
+      checks.push(await checkB2Access(env));
+      checks.push(await checkGmailRefresh(env));
+    }
   }
 
   const interimJson = JSON.stringify(checks);
@@ -565,13 +909,16 @@ export async function runExternalReadinessChecks(options: {
     warn: checks.filter((c) => c.status === 'WARN').length,
   };
 
+  const dbCheckId = stagingOnly ? 'neon-staging-database' : 'neon-database';
+
   return {
     checkedAt: new Date().toISOString(),
     localOnly: Boolean(options.localOnly),
+    stagingOnly,
     counts,
     readyForDryRun:
       counts.fail === 0 &&
-      checks.find((c) => c.id === 'neon-database')?.status === 'PASS' &&
+      checks.find((c) => c.id === dbCheckId)?.status === 'PASS' &&
       checks.find((c) => c.id === 'backblaze-b2')?.status === 'PASS',
     checks,
   };
@@ -580,11 +927,13 @@ export async function runExternalReadinessChecks(options: {
 async function main(): Promise<void> {
   const args = new Set(process.argv.slice(2));
   const localOnly = args.has('--local-only');
+  const stagingOnly = args.has('--staging-only');
   const includeBackupEnv = args.has('--include-backup-env');
   const requireLive = args.has('--require-live');
 
   const report = await runExternalReadinessChecks({
     localOnly,
+    stagingOnly,
     includeBackupEnv,
   });
 

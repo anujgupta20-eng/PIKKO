@@ -1,8 +1,15 @@
-
-name: PIKKO Isolated Database Restore Test
+name: Isolated Encrypted Backup Restore Test
 
 on:
   workflow_dispatch:
+    inputs:
+      backup_key:
+        description: 'Optional B2 object key (defaults to latest postgres-backups/*.dump.gpg)'
+        required: false
+        default: ''
+  schedule:
+    # Weekly isolated restore drill on Sunday at 04:00 UTC
+    - cron: '0 4 * * 0'
 
 permissions:
   contents: read
@@ -10,17 +17,29 @@ permissions:
 jobs:
   restore-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 15
     steps:
-      - name: Install PostgreSQL client, GnuPG and AWS CLI
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client gnupg awscli
+          sudo apt-get install -y postgresql-client-16 gnupg awscli
 
-      - name: Verify required secrets
+      - name: Install project dependencies cleanly
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Verify required restore-test secrets and isolation guard
         env:
-          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+          VERIFY_RESTORE_DATABASE_URL: ${{ secrets.VERIFY_RESTORE_DATABASE_URL }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
           B2_BACKUP_BUCKET_NAME: ${{ secrets.B2_BACKUP_BUCKET_NAME }}
           B2_BACKUP_ENDPOINT: ${{ secrets.B2_BACKUP_ENDPOINT }}
@@ -29,90 +48,83 @@ jobs:
           B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
         run: |
           set -euo pipefail
-          for name in RESTORE_TEST_DATABASE_URL \
+          for var_name in \
+            VERIFY_RESTORE_DATABASE_URL \
             PIKKO_BACKUP_ENCRYPTION_PASSPHRASE \
-            B2_BACKUP_BUCKET_NAME B2_BACKUP_ENDPOINT \
-            B2_BACKUP_REGION B2_BACKUP_KEY_ID B2_BACKUP_APP_KEY; do
-            if [ -z "${!name:-}" ]; then
-              echo "Missing secret: $name" >&2
+            B2_BACKUP_BUCKET_NAME \
+            B2_BACKUP_ENDPOINT \
+            B2_BACKUP_REGION \
+            B2_BACKUP_KEY_ID \
+            B2_BACKUP_APP_KEY; do
+            if [ -z "${!var_name:-}" ]; then
+              echo "Missing required GitHub secret: ${var_name}" >&2
               exit 1
             fi
           done
 
-      - name: Download latest encrypted backup
+          node -e "
+            const norm = (u) => {
+              if (!u) return '';
+              const p = new URL(u);
+              const host = p.hostname.toLowerCase().replace(/-pooler\./i, '.');
+              return p.protocol + '//' + host + ':' + (p.port || '5432') + p.pathname;
+            };
+            const restore = norm(process.env.VERIFY_RESTORE_DATABASE_URL);
+            const mig = norm(process.env.MIGRATION_DATABASE_URL);
+            const runtime = norm(process.env.DATABASE_URL);
+            if (!restore || restore === mig || restore === runtime) {
+              console.error('Refusing restore drill: VERIFY_RESTORE_DATABASE_URL must target an isolated branch (pikko-restore-test), never production.');
+              process.exit(1);
+            }
+          "
+
+      - name: Download latest encrypted backup archive from private B2 bucket
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
           AWS_DEFAULT_REGION: ${{ secrets.B2_BACKUP_REGION }}
           B2_BACKUP_ENDPOINT: ${{ secrets.B2_BACKUP_ENDPOINT }}
           B2_BACKUP_BUCKET_NAME: ${{ secrets.B2_BACKUP_BUCKET_NAME }}
+          INPUT_BACKUP_KEY: ${{ inputs.backup_key }}
         run: |
           set -euo pipefail
           ENDPOINT_URL="https://${B2_BACKUP_ENDPOINT#https://}"
-          KEY="$(aws s3api list-objects-v2 \
-            --bucket "$B2_BACKUP_BUCKET_NAME" \
-            --prefix "postgres-backups/" \
-            --endpoint-url "$ENDPOINT_URL" \
-            --query 'reverse(sort_by(Contents, &LastModified))[0].Key' \
-            --output text)"
+          TARGET_KEY="${INPUT_BACKUP_KEY}"
+          if [ -z "${TARGET_KEY}" ]; then
+            TARGET_KEY="$(aws s3api list-objects-v2 \
+              --bucket "${B2_BACKUP_BUCKET_NAME}" \
+              --prefix "postgres-backups/" \
+              --endpoint-url "${ENDPOINT_URL}" \
+              --query 'sort_by(Contents, &LastModified)[-1].Key' \
+              --output text)"
+          fi
 
-          if [ -z "$KEY" ] || [ "$KEY" = "None" ]; then
-            echo "No backup found in Backblaze." >&2
+          if [ -z "${TARGET_KEY}" ] || [ "${TARGET_KEY}" = "None" ]; then
+            echo "No encrypted backup archive found under postgres-backups/ in B2 backup bucket." >&2
             exit 1
           fi
 
-          mkdir -p "$RUNNER_TEMP/pikko-restore"
-          echo "$KEY" > "$RUNNER_TEMP/backup-key.txt"
+          WORK_DIR="$(mktemp -d)"
+          ARCHIVE_PATH="${WORK_DIR}/latest-backup.dump.gpg"
+          aws s3 cp "s3://${B2_BACKUP_BUCKET_NAME}/${TARGET_KEY}" "${ARCHIVE_PATH}" \
+            --endpoint-url "${ENDPOINT_URL}"
+          test -s "${ARCHIVE_PATH}"
+          echo "ARCHIVE_PATH=${ARCHIVE_PATH}" >> "${GITHUB_ENV}"
+          echo "Downloaded encrypted backup key: ${TARGET_KEY}"
 
-          aws s3 cp \
-            "s3://${B2_BACKUP_BUCKET_NAME}/${KEY}" \
-            "$RUNNER_TEMP/pikko-restore/backup.dump.gpg" \
-            --endpoint-url "$ENDPOINT_URL"
-
-      - name: Decrypt and restore into isolated Neon branch
+      - name: Decrypt and verify restore against isolated test Neon branch (pikko-restore-test)
         env:
-          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+          VERIFY_RESTORE_DATABASE_URL: ${{ secrets.VERIFY_RESTORE_DATABASE_URL }}
+          MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
           set -euo pipefail
-          DIR="$RUNNER_TEMP/pikko-restore"
+          node scripts/verify-backup-restore.ts --file "${ARCHIVE_PATH}"
 
-          printf '%s' "$PIKKO_BACKUP_ENCRYPTION_PASSPHRASE" | gpg \
-            --batch --yes --pinentry-mode loopback \
-            --passphrase-fd 0 \
-            --decrypt \
-            --output "$DIR/backup.dump" \
-            "$DIR/backup.dump.gpg"
-
-          test -s "$DIR/backup.dump"
-          echo "=== BACKUP ARCHIVE CONTENTS ==="
-          pg_restore --list "$DIR/backup.dump" | head -60
-
-          pg_restore \
-            --verbose \
-            --exit-on-error \
-            --clean \
-            --if-exists \
-            --no-owner \
-            --no-acl \
-            --dbname="$RESTORE_TEST_DATABASE_URL" \
-            "$DIR/backup.dump"
-
-      - name: Verify restored database tables
-        env:
-          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+      - name: Clean up temporary downloaded archive
+        if: always()
         run: |
-          set -euo pipefail
-
-          TABLE_COUNT="$(psql "$RESTORE_TEST_DATABASE_URL" \
-            -X -A -t -v ON_ERROR_STOP=1 \
-            -c "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema');")"
-
-          echo "Restored application table count: $TABLE_COUNT"
-
-          if ! [[ "$TABLE_COUNT" =~ ^[0-9]+$ ]] || [ "$TABLE_COUNT" -eq 0 ]; then
-            echo "Restore verification failed: no application tables found." >&2
-            exit 1
+          if [ -n "${ARCHIVE_PATH:-}" ] && [ -f "${ARCHIVE_PATH}" ]; then
+            rm -f "${ARCHIVE_PATH}"
           fi
-
-          echo "SUCCESS: Isolated database restore verified."

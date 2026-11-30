@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import {
   getEmailConfigStatus,
@@ -53,7 +55,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('[PIKKO Gmail Test Error]', err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+const isCliEntry =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isCliEntry) {
+  main().catch((err) => {
+    console.error('[PIKKO Gmail Test Error]', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}
