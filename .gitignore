@@ -2,7 +2,7 @@ node_modules/
 build/
 dist/
 coverage/
-data/
+/data/
 .migration-backups/
 .DS_Store
 *.log
