@@ -85,6 +85,8 @@ jobs:
             "$DIR/backup.dump.gpg"
 
           test -s "$DIR/backup.dump"
+          echo "=== BACKUP ARCHIVE CONTENTS ==="
+          pg_restore --list "$DIR/backup.dump" | head -60
 
           pg_restore \
             --verbose \
