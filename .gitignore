@@ -1,0 +1,11 @@
+node_modules/
+build/
+dist/
+coverage/
+data/
+.migration-backups/
+.DS_Store
+*.log
+.env*
+!.env.example
+.aistudio/

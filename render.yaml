@@ -1,0 +1,52 @@
+services:
+  - type: web
+    name: pikko-web
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: NODE_ENV=production node server.ts
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.23.5
+      - key: APP_URL
+        sync: false
+      - key: PIKKO_SESSION_SECRET
+        generateValue: true
+      - key: PIKKO_ADMIN_PASSCODE
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: OBJECT_STORAGE_PROVIDER
+        value: b2
+      - key: B2_ENDPOINT
+        sync: false
+      - key: B2_REGION
+        sync: false
+      - key: B2_BUCKET_NAME
+        sync: false
+      - key: B2_KEY_ID
+        sync: false
+      - key: B2_APP_KEY
+        sync: false
+      - key: B2_KEY_PREFIX
+        value: private-avatars
+      - key: EMAIL_PROVIDER
+        value: gmail-api
+      - key: GMAIL_CLIENT_ID
+        sync: false
+      - key: GMAIL_CLIENT_SECRET
+        sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false
+      - key: EMAIL_FROM_ADDRESS
+        value: coloring.pikko@gmail.com
+      - key: EMAIL_FROM_NAME
+        value: PIKKO
+      - key: EMAIL_REPLY_TO
+        value: coloring.pikko@gmail.com
+      - key: PIKKO_FREE_DAILY_ALLOWANCE
+        value: "5"

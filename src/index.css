@@ -1,0 +1,77 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Fredoka', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    overflow-x: clip;
+  }
+
+  body {
+    overflow-x: clip;
+    background-color: #FFFDF7;
+    color: #0F172A;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.rainbow-divider {
+  height: 6px;
+  background: linear-gradient(
+    90deg,
+    #FF5A5F 0%,
+    #FF9F1C 18%,
+    #FFD166 36%,
+    #2EC4B6 54%,
+    #3B82F6 72%,
+    #9B5DE5 90%,
+    #F15BB5 100%
+  );
+}
+
+.pikko-paper-dots {
+  background-image: radial-gradient(rgba(30, 27, 75, 0.065) 1.25px, transparent 1.25px);
+  background-size: 22px 22px;
+}
+
+.pikko-paintbook-card {
+  box-shadow: 0 6px 0 rgba(30, 27, 75, 0.08);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .pikko-print-page {
+    break-after: page;
+    page-break-after: always;
+  }
+
+  .pikko-print-page:last-child {
+    break-after: auto;
+    page-break-after: auto;
+  }
+}

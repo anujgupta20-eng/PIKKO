@@ -1,0 +1,6 @@
+{
+  "name": "PIKKO",
+  "description": "PIKKO — Little hands. BIG imagination! A cheerful, ad-free children's colouring playground with daily pictures, safe family sharing, and parent controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
