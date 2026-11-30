@@ -1,0 +1,116 @@
+
+name: PIKKO Isolated Database Restore Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  restore-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install PostgreSQL client, GnuPG and AWS CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client gnupg awscli
+
+      - name: Verify required secrets
+        env:
+          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+          PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
+          B2_BACKUP_BUCKET_NAME: ${{ secrets.B2_BACKUP_BUCKET_NAME }}
+          B2_BACKUP_ENDPOINT: ${{ secrets.B2_BACKUP_ENDPOINT }}
+          B2_BACKUP_REGION: ${{ secrets.B2_BACKUP_REGION }}
+          B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+        run: |
+          set -euo pipefail
+          for name in RESTORE_TEST_DATABASE_URL \
+            PIKKO_BACKUP_ENCRYPTION_PASSPHRASE \
+            B2_BACKUP_BUCKET_NAME B2_BACKUP_ENDPOINT \
+            B2_BACKUP_REGION B2_BACKUP_KEY_ID B2_BACKUP_APP_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "Missing secret: $name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Download latest encrypted backup
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.B2_BACKUP_REGION }}
+          B2_BACKUP_ENDPOINT: ${{ secrets.B2_BACKUP_ENDPOINT }}
+          B2_BACKUP_BUCKET_NAME: ${{ secrets.B2_BACKUP_BUCKET_NAME }}
+        run: |
+          set -euo pipefail
+          ENDPOINT_URL="https://${B2_BACKUP_ENDPOINT#https://}"
+          KEY="$(aws s3api list-objects-v2 \
+            --bucket "$B2_BACKUP_BUCKET_NAME" \
+            --prefix "postgres-backups/" \
+            --endpoint-url "$ENDPOINT_URL" \
+            --query 'reverse(sort_by(Contents, &LastModified))[0].Key' \
+            --output text)"
+
+          if [ -z "$KEY" ] || [ "$KEY" = "None" ]; then
+            echo "No backup found in Backblaze." >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/pikko-restore"
+          echo "$KEY" > "$RUNNER_TEMP/backup-key.txt"
+
+          aws s3 cp \
+            "s3://${B2_BACKUP_BUCKET_NAME}/${KEY}" \
+            "$RUNNER_TEMP/pikko-restore/backup.dump.gpg" \
+            --endpoint-url "$ENDPOINT_URL"
+
+      - name: Decrypt and restore into isolated Neon branch
+        env:
+          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+          PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/pikko-restore"
+
+          printf '%s' "$PIKKO_BACKUP_ENCRYPTION_PASSPHRASE" | gpg \
+            --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 \
+            --decrypt \
+            --output "$DIR/backup.dump" \
+            "$DIR/backup.dump.gpg"
+
+          test -s "$DIR/backup.dump"
+
+          pg_restore \
+            --verbose \
+            --exit-on-error \
+            --clean \
+            --if-exists \
+            --no-owner \
+            --no-acl \
+            --dbname="$RESTORE_TEST_DATABASE_URL" \
+            "$DIR/backup.dump"
+
+      - name: Verify restored database tables
+        env:
+          RESTORE_TEST_DATABASE_URL: ${{ secrets.RESTORE_TEST_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+
+          TABLE_COUNT="$(psql "$RESTORE_TEST_DATABASE_URL" \
+            -X -A -t -v ON_ERROR_STOP=1 \
+            -c "SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema');")"
+
+          echo "Restored application table count: $TABLE_COUNT"
+
+          if ! [[ "$TABLE_COUNT" =~ ^[0-9]+$ ]] || [ "$TABLE_COUNT" -eq 0 ]; then
+            echo "Restore verification failed: no application tables found." >&2
+            exit 1
+          fi
+
+          echo "SUCCESS: Isolated database restore verified."
