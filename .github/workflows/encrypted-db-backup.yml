@@ -1,4 +1,3 @@
-
 name: Encrypted PostgreSQL Backup to Backblaze B2
 
 on:
@@ -19,32 +18,58 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-            - name: Install PostgreSQL 18 client, GnuPG, and AWS CLI
+      # --------------------------------------------------
+      # INSTALL POSTGRESQL 18, GPG AND AWS CLI
+      # --------------------------------------------------
+      - name: Install PostgreSQL 18 client, GnuPG, and AWS CLI
         run: |
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y postgresql-common gnupg curl unzip ca-certificates
+          sudo apt-get install -y curl ca-certificates gnupg unzip
 
-          # Add the official PostgreSQL package repository
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
+          # Add official PostgreSQL signing key
+          sudo install -d /usr/share/postgresql-common/pgdg
+
+          sudo curl -fsSL \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+
+          # Configure official PostgreSQL repository
+          sudo tee /etc/apt/sources.list.d/pgdg.sources > /dev/null <<'EOF'
+          Types: deb
+          URIs: https://apt.postgresql.org/pub/repos/apt
+          Suites: noble-pgdg
+          Architectures: amd64
+          Components: main
+          Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          EOF
 
           # Install PostgreSQL 18 client
           sudo apt-get update
           sudo apt-get install -y postgresql-client-18
 
           # Install or update AWS CLI v2
-          curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+          curl -fsSL \
+            https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
+            -o awscliv2.zip
+
           unzip -q awscliv2.zip
+
           sudo ./aws/install --update
+
           rm -rf aws awscliv2.zip
 
+          # Verify installed versions
           echo "Installed tool versions:"
           pg_dump --version
           pg_restore --version
           gpg --version
           aws --version
 
+      # --------------------------------------------------
+      # VERIFY REQUIRED SECRETS
+      # --------------------------------------------------
       - name: Verify required backup secrets are configured
         env:
           MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
@@ -74,6 +99,9 @@ jobs:
 
           echo "All required backup secrets are configured."
 
+      # --------------------------------------------------
+      # VERIFY DATABASE TABLES AND SEEDED DATA
+      # --------------------------------------------------
       - name: Verify PIKKO application tables exist and contain seeded library data before backup
         env:
           MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
@@ -97,7 +125,8 @@ jobs:
           )
 
           for tbl in "${REQUIRED_TABLES[@]}"; do
-            EXISTS="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT to_regclass('public.${tbl}') IS NOT NULL;")"
+            EXISTS="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+              "SELECT to_regclass('public.${tbl}') IS NOT NULL;")"
 
             if [ "${EXISTS}" != "t" ]; then
               echo "Pre-backup check failed: required table public.${tbl} does not exist. Run external migration before creating backups." >&2
@@ -105,18 +134,24 @@ jobs:
             fi
           done
 
-          LIB_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.library_illustrations;")"
-          PARENT_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.parents;")"
+          LIB_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+            "SELECT COUNT(*) FROM public.library_illustrations;")"
+
+          PARENT_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+            "SELECT COUNT(*) FROM public.parents;")"
 
           echo "Pre-backup table verification passed."
           echo "Library illustrations: ${LIB_COUNT}"
           echo "Registered parents: ${PARENT_COUNT}"
 
           if [ "${LIB_COUNT}" -lt 1 ]; then
-            echo "Pre-backup check failed: library_illustrations contains no data." >&2
+            echo "Pre-backup check failed: public.library_illustrations has 0 rows. Database appears unseeded or unmigrated." >&2
             exit 1
           fi
 
+      # --------------------------------------------------
+      # CREATE AND ENCRYPT DATABASE BACKUP
+      # --------------------------------------------------
       - name: Create compressed pg_dump and AES-256 encrypted archive
         env:
           MIGRATION_DATABASE_URL: ${{ secrets.MIGRATION_DATABASE_URL }}
@@ -126,8 +161,11 @@ jobs:
 
           STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
           WORK_DIR="$(mktemp -d)"
+
           DUMP_FILE="${WORK_DIR}/pikko_${STAMP}.dump"
           ENC_FILE="${DUMP_FILE}.gpg"
+
+          echo "Creating PostgreSQL database backup..."
 
           pg_dump \
             --format=custom \
@@ -137,13 +175,21 @@ jobs:
             --file="${DUMP_FILE}" \
             "${MIGRATION_DATABASE_URL}"
 
-          test -s "${DUMP_FILE}"
-
-          if ! pg_restore --list "${DUMP_FILE}" | grep -q "TABLE DATA public library_illustrations"; then
-            echo "Dump verification failed: archive does not contain library illustration data." >&2
+          if [ ! -s "${DUMP_FILE}" ]; then
+            echo "Backup failed: generated dump file is empty." >&2
             exit 1
           fi
 
+          # Verify the backup contains library illustration data
+          if ! pg_restore --list "${DUMP_FILE}" | grep -q "TABLE DATA public library_illustrations"; then
+            echo "Dump verification failed: archive does not contain public.library_illustrations table data." >&2
+            rm -f "${DUMP_FILE}"
+            exit 1
+          fi
+
+          echo "Database dump created and verified."
+
+          # Encrypt using AES-256
           printf '%s' "${PIKKO_BACKUP_ENCRYPTION_PASSPHRASE}" | gpg \
             --batch \
             --yes \
@@ -154,7 +200,9 @@ jobs:
             --output "${ENC_FILE}" \
             "${DUMP_FILE}"
 
+          # Verify encrypted archive by decrypting and comparing SHA-256
           ORIG_SHA="$(sha256sum "${DUMP_FILE}" | awk '{print $1}')"
+
           TEST_DEC="${WORK_DIR}/verify.dump"
 
           printf '%s' "${PIKKO_BACKUP_ENCRYPTION_PASSPHRASE}" | gpg \
@@ -173,6 +221,9 @@ jobs:
             exit 1
           fi
 
+          echo "Encryption verification passed."
+
+          # Delete unencrypted files
           rm -f "${DUMP_FILE}" "${TEST_DEC}"
 
           ENC_SHA="$(sha256sum "${ENC_FILE}" | awk '{print $1}')"
@@ -181,8 +232,11 @@ jobs:
           echo "BACKUP_KEY=postgres-backups/pikko_${STAMP}.dump.gpg" >> "${GITHUB_ENV}"
           echo "ENC_SHA=${ENC_SHA}" >> "${GITHUB_ENV}"
 
-          echo "Encrypted backup created and verified successfully."
+          echo "Encrypted backup successfully prepared."
 
+      # --------------------------------------------------
+      # UPLOAD TO PRIVATE BACKBLAZE B2 BUCKET
+      # --------------------------------------------------
       - name: Upload encrypted backup to private Backblaze B2 bucket and prune > 30 days
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
@@ -195,17 +249,22 @@ jobs:
 
           ENDPOINT_URL="https://${B2_BACKUP_ENDPOINT#https://}"
 
-          aws s3 cp "${ENC_FILE}" "s3://${B2_BACKUP_BUCKET_NAME}/${BACKUP_KEY}" \
+          echo "Uploading encrypted backup to Backblaze B2..."
+
+          aws s3 cp \
+            "${ENC_FILE}" \
+            "s3://${B2_BACKUP_BUCKET_NAME}/${BACKUP_KEY}" \
             --endpoint-url "${ENDPOINT_URL}" \
             --metadata "sha256=${ENC_SHA}"
 
+          # Verify uploaded object exists
           aws s3api head-object \
             --bucket "${B2_BACKUP_BUCKET_NAME}" \
             --key "${BACKUP_KEY}" \
-            --endpoint-url "${ENDPOINT_URL}" >/dev/null
+            --endpoint-url "${ENDPOINT_URL}" \
+            >/dev/null
 
-          echo "Encrypted backup successfully uploaded and verified."
-          echo "Backup location: ${BACKUP_KEY}"
+          echo "Backblaze B2 upload verification passed."
 
           # Retention cleanup: keep newest 30 daily encrypted backups
           OLD_KEYS="$(aws s3api list-objects-v2 \
@@ -217,11 +276,12 @@ jobs:
 
           for k in ${OLD_KEYS}; do
             if [ "${k}" != "None" ] && [ -n "${k}" ]; then
-              aws s3 rm "s3://${B2_BACKUP_BUCKET_NAME}/${k}" \
+              aws s3 rm \
+                "s3://${B2_BACKUP_BUCKET_NAME}/${k}" \
                 --endpoint-url "${ENDPOINT_URL}"
             fi
           done
 
           rm -f "${ENC_FILE}"
 
-          echo "Backup workflow completed."
+          echo "Backup upload and retention cleanup completed."
