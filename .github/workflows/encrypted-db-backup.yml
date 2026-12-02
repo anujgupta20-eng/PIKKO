@@ -1,3 +1,4 @@
+
 name: Encrypted PostgreSQL Backup to Backblaze B2
 
 on:
@@ -49,21 +50,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y postgresql-client-18
 
+          # Confirm PostgreSQL 18 binaries exist
+          test -x /usr/lib/postgresql/18/bin/pg_dump
+          test -x /usr/lib/postgresql/18/bin/pg_restore
+          test -x /usr/lib/postgresql/18/bin/psql
+
+          # Prioritise PostgreSQL 18 for all subsequent steps
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+
           # Install or update AWS CLI v2
           curl -fsSL \
             https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
             -o awscliv2.zip
 
           unzip -q awscliv2.zip
-
           sudo ./aws/install --update
-
           rm -rf aws awscliv2.zip
 
-          # Verify installed versions
+          # Verify exact PostgreSQL 18 binaries
+          echo "PostgreSQL binary locations:"
+          which pg_dump
+          which pg_restore
+          which psql
+
           echo "Installed tool versions:"
-          pg_dump --version
-          pg_restore --version
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/18/bin/pg_restore --version
+          /usr/lib/postgresql/18/bin/psql --version
           gpg --version
           aws --version
 
@@ -108,6 +122,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          PSQL="/usr/lib/postgresql/18/bin/psql"
+
           REQUIRED_TABLES=(
             parents
             used_pin_reset_tokens
@@ -125,7 +141,7 @@ jobs:
           )
 
           for tbl in "${REQUIRED_TABLES[@]}"; do
-            EXISTS="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+            EXISTS="$("${PSQL}" "${MIGRATION_DATABASE_URL}" -Atc \
               "SELECT to_regclass('public.${tbl}') IS NOT NULL;")"
 
             if [ "${EXISTS}" != "t" ]; then
@@ -134,10 +150,10 @@ jobs:
             fi
           done
 
-          LIB_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+          LIB_COUNT="$("${PSQL}" "${MIGRATION_DATABASE_URL}" -Atc \
             "SELECT COUNT(*) FROM public.library_illustrations;")"
 
-          PARENT_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc \
+          PARENT_COUNT="$("${PSQL}" "${MIGRATION_DATABASE_URL}" -Atc \
             "SELECT COUNT(*) FROM public.parents;")"
 
           echo "Pre-backup table verification passed."
@@ -159,6 +175,8 @@ jobs:
         run: |
           set -euo pipefail
 
+          PG_BIN="/usr/lib/postgresql/18/bin"
+
           STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
           WORK_DIR="$(mktemp -d)"
 
@@ -166,8 +184,11 @@ jobs:
           ENC_FILE="${DUMP_FILE}.gpg"
 
           echo "Creating PostgreSQL database backup..."
+          echo "Using: ${PG_BIN}/pg_dump"
+          "${PG_BIN}/pg_dump" --version
 
-          pg_dump \
+          # Create compressed PostgreSQL dump using version 18
+          "${PG_BIN}/pg_dump" \
             --format=custom \
             --compress=9 \
             --no-owner \
@@ -180,8 +201,8 @@ jobs:
             exit 1
           fi
 
-          # Verify the backup contains library illustration data
-          if ! pg_restore --list "${DUMP_FILE}" | grep -q "TABLE DATA public library_illustrations"; then
+          # Verify archive contains library illustration table data
+          if ! "${PG_BIN}/pg_restore" --list "${DUMP_FILE}" | grep -q "TABLE DATA public library_illustrations"; then
             echo "Dump verification failed: archive does not contain public.library_illustrations table data." >&2
             rm -f "${DUMP_FILE}"
             exit 1
@@ -223,7 +244,7 @@ jobs:
 
           echo "Encryption verification passed."
 
-          # Delete unencrypted files
+          # Remove unencrypted files
           rm -f "${DUMP_FILE}" "${TEST_DEC}"
 
           ENC_SHA="$(sha256sum "${ENC_FILE}" | awk '{print $1}')"
@@ -266,7 +287,7 @@ jobs:
 
           echo "Backblaze B2 upload verification passed."
 
-          # Retention cleanup: keep newest 30 daily encrypted backups
+          # Retention cleanup: keep newest 30 encrypted backups
           OLD_KEYS="$(aws s3api list-objects-v2 \
             --bucket "${B2_BACKUP_BUCKET_NAME}" \
             --prefix "postgres-backups/" \
