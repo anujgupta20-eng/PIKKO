@@ -1,3 +1,4 @@
+
 name: Encrypted PostgreSQL Backup to Backblaze B2
 
 on:
@@ -11,16 +12,22 @@ permissions:
 
 jobs:
   encrypted-backup:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y postgresql-client-16 gnupg awscli
+          pg_dump --version
+          pg_restore --version
+          gpg --version
+          aws --version
 
       - name: Verify required backup secrets are configured
         env:
@@ -32,6 +39,7 @@ jobs:
           B2_BACKUP_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
           B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
         run: |
+          set -euo pipefail
           for var_name in \
             MIGRATION_DATABASE_URL \
             PIKKO_BACKUP_ENCRYPTION_PASSPHRASE \
@@ -66,6 +74,7 @@ jobs:
             analytics_visitor_sessions
             analytics_events
           )
+
           for tbl in "${REQUIRED_TABLES[@]}"; do
             EXISTS="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT to_regclass('public.${tbl}') IS NOT NULL;")"
             if [ "${EXISTS}" != "t" ]; then
@@ -76,7 +85,9 @@ jobs:
 
           LIB_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.library_illustrations;")"
           PARENT_COUNT="$(psql "${MIGRATION_DATABASE_URL}" -Atc "SELECT COUNT(*) FROM public.parents;")"
+
           echo "Pre-backup table verification passed (library_illustrations=${LIB_COUNT}, parents=${PARENT_COUNT})."
+
           if [ "${LIB_COUNT}" -lt 1 ]; then
             echo "Pre-backup check failed: public.library_illustrations has 0 rows (database appears unseeded/unmigrated)." >&2
             exit 1
@@ -88,6 +99,7 @@ jobs:
           PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
           set -euo pipefail
+
           STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
           WORK_DIR="$(mktemp -d)"
           DUMP_FILE="${WORK_DIR}/pikko_${STAMP}.dump"
@@ -119,9 +131,9 @@ jobs:
             --output "${ENC_FILE}" \
             "${DUMP_FILE}"
 
-          # Verify encrypted archive decrypts cleanly & matches exact SHA-256 before deleting plaintext
           ORIG_SHA="$(sha256sum "${DUMP_FILE}" | awk '{print $1}')"
           TEST_DEC="${WORK_DIR}/verify.dump"
+
           printf '%s' "${PIKKO_BACKUP_ENCRYPTION_PASSPHRASE}" | gpg \
             --batch \
             --yes \
@@ -130,14 +142,18 @@ jobs:
             --decrypt \
             --output "${TEST_DEC}" \
             "${ENC_FILE}"
+
           DEC_SHA="$(sha256sum "${TEST_DEC}" | awk '{print $1}')"
+
           if [ "${ORIG_SHA}" != "${DEC_SHA}" ]; then
             echo "Backup encryption round-trip SHA-256 mismatch!" >&2
             exit 1
           fi
 
           rm -f "${DUMP_FILE}" "${TEST_DEC}"
+
           ENC_SHA="$(sha256sum "${ENC_FILE}" | awk '{print $1}')"
+
           echo "ENC_FILE=${ENC_FILE}" >> "${GITHUB_ENV}"
           echo "BACKUP_KEY=postgres-backups/pikko_${STAMP}.dump.gpg" >> "${GITHUB_ENV}"
           echo "ENC_SHA=${ENC_SHA}" >> "${GITHUB_ENV}"
@@ -151,7 +167,9 @@ jobs:
           B2_BACKUP_BUCKET_NAME: ${{ secrets.B2_BACKUP_BUCKET_NAME }}
         run: |
           set -euo pipefail
+
           ENDPOINT_URL="https://${B2_BACKUP_ENDPOINT#https://}"
+
           aws s3 cp "${ENC_FILE}" "s3://${B2_BACKUP_BUCKET_NAME}/${BACKUP_KEY}" \
             --endpoint-url "${ENDPOINT_URL}" \
             --metadata "sha256=${ENC_SHA}"
@@ -160,6 +178,8 @@ jobs:
             --bucket "${B2_BACKUP_BUCKET_NAME}" \
             --key "${BACKUP_KEY}" \
             --endpoint-url "${ENDPOINT_URL}" >/dev/null
+
+          echo "Encrypted backup successfully uploaded and verified."
 
           # Retention cleanup: keep newest 30 daily encrypted backups
           OLD_KEYS="$(aws s3api list-objects-v2 \
@@ -171,7 +191,9 @@ jobs:
 
           for k in ${OLD_KEYS}; do
             if [ "${k}" != "None" ] && [ -n "${k}" ]; then
-              aws s3 rm "s3://${B2_BACKUP_BUCKET_NAME}/${k}" --endpoint-url "${ENDPOINT_URL}"
+              aws s3 rm "s3://${B2_BACKUP_BUCKET_NAME}/${k}" \
+                --endpoint-url "${ENDPOINT_URL}"
             fi
           done
+
           rm -f "${ENC_FILE}"
