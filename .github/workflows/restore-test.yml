@@ -1,3 +1,4 @@
+
 name: Isolated Encrypted Backup Restore Test
 
 on:
@@ -16,25 +17,92 @@ permissions:
 
 jobs:
   restore-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # --------------------------------------------------
+      # SETUP NODE.JS
+      # --------------------------------------------------
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI
+      # --------------------------------------------------
+      # INSTALL POSTGRESQL 18, GPG AND AWS CLI
+      # --------------------------------------------------
+      - name: Install PostgreSQL 18 client, GnuPG, and AWS CLI
         run: |
-          sudo apt-get update
-          sudo apt-get install -y postgresql-client-16 gnupg awscli
+          set -euo pipefail
 
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates gnupg unzip
+
+          # Add official PostgreSQL signing key
+          sudo install -d /usr/share/postgresql-common/pgdg
+
+          sudo curl -fsSL \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+
+          # Configure official PostgreSQL repository
+          sudo tee /etc/apt/sources.list.d/pgdg.sources > /dev/null <<'EOF'
+          Types: deb
+          URIs: https://apt.postgresql.org/pub/repos/apt
+          Suites: noble-pgdg
+          Architectures: amd64
+          Components: main
+          Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
+          EOF
+
+          # Install PostgreSQL 18 client
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+
+          # Verify PostgreSQL 18 binaries
+          test -x /usr/lib/postgresql/18/bin/pg_dump
+          test -x /usr/lib/postgresql/18/bin/pg_restore
+          test -x /usr/lib/postgresql/18/bin/psql
+
+          # Make PostgreSQL 18 available to all subsequent steps
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+
+          # Install or update AWS CLI v2
+          curl -fsSL \
+            https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip \
+            -o awscliv2.zip
+
+          unzip -q awscliv2.zip
+          sudo ./aws/install --update
+          rm -rf aws awscliv2.zip
+
+          # Verify installed tools
+          echo "PostgreSQL binary locations:"
+          which pg_dump
+          which pg_restore
+          which psql
+
+          echo "Installed versions:"
+          pg_dump --version
+          pg_restore --version
+          psql --version
+          gpg --version
+          aws --version
+
+      # --------------------------------------------------
+      # INSTALL PROJECT DEPENDENCIES
+      # --------------------------------------------------
       - name: Install project dependencies cleanly
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      # --------------------------------------------------
+      # VERIFY SECRETS AND PROTECT PRODUCTION DATABASE
+      # --------------------------------------------------
       - name: Verify required restore-test secrets and isolation guard
         env:
           VERIFY_RESTORE_DATABASE_URL: ${{ secrets.VERIFY_RESTORE_DATABASE_URL }}
@@ -48,6 +116,7 @@ jobs:
           B2_BACKUP_APP_KEY: ${{ secrets.B2_BACKUP_APP_KEY }}
         run: |
           set -euo pipefail
+
           for var_name in \
             VERIFY_RESTORE_DATABASE_URL \
             PIKKO_BACKUP_ENCRYPTION_PASSPHRASE \
@@ -56,12 +125,14 @@ jobs:
             B2_BACKUP_REGION \
             B2_BACKUP_KEY_ID \
             B2_BACKUP_APP_KEY; do
+
             if [ -z "${!var_name:-}" ]; then
               echo "Missing required GitHub secret: ${var_name}" >&2
               exit 1
             fi
           done
 
+          # Refuse to restore into production databases
           node -e "
             const norm = (u) => {
               if (!u) return '';
@@ -69,15 +140,23 @@ jobs:
               const host = p.hostname.toLowerCase().replace(/-pooler\./i, '.');
               return p.protocol + '//' + host + ':' + (p.port || '5432') + p.pathname;
             };
+
             const restore = norm(process.env.VERIFY_RESTORE_DATABASE_URL);
             const mig = norm(process.env.MIGRATION_DATABASE_URL);
             const runtime = norm(process.env.DATABASE_URL);
+
             if (!restore || restore === mig || restore === runtime) {
               console.error('Refusing restore drill: VERIFY_RESTORE_DATABASE_URL must target an isolated branch (pikko-restore-test), never production.');
               process.exit(1);
             }
           "
 
+          echo "Required secrets verified."
+          echo "Database isolation guard passed."
+
+      # --------------------------------------------------
+      # DOWNLOAD ENCRYPTED BACKUP FROM B2
+      # --------------------------------------------------
       - name: Download latest encrypted backup archive from private B2 bucket
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.B2_BACKUP_KEY_ID }}
@@ -88,8 +167,11 @@ jobs:
           INPUT_BACKUP_KEY: ${{ inputs.backup_key }}
         run: |
           set -euo pipefail
+
           ENDPOINT_URL="https://${B2_BACKUP_ENDPOINT#https://}"
           TARGET_KEY="${INPUT_BACKUP_KEY}"
+
+          # If no key is provided, select the latest backup
           if [ -z "${TARGET_KEY}" ]; then
             TARGET_KEY="$(aws s3api list-objects-v2 \
               --bucket "${B2_BACKUP_BUCKET_NAME}" \
@@ -104,14 +186,29 @@ jobs:
             exit 1
           fi
 
+          # Download encrypted archive
           WORK_DIR="$(mktemp -d)"
           ARCHIVE_PATH="${WORK_DIR}/latest-backup.dump.gpg"
-          aws s3 cp "s3://${B2_BACKUP_BUCKET_NAME}/${TARGET_KEY}" "${ARCHIVE_PATH}" \
-            --endpoint-url "${ENDPOINT_URL}"
-          test -s "${ARCHIVE_PATH}"
-          echo "ARCHIVE_PATH=${ARCHIVE_PATH}" >> "${GITHUB_ENV}"
-          echo "Downloaded encrypted backup key: ${TARGET_KEY}"
 
+          aws s3 cp \
+            "s3://${B2_BACKUP_BUCKET_NAME}/${TARGET_KEY}" \
+            "${ARCHIVE_PATH}" \
+            --endpoint-url "${ENDPOINT_URL}"
+
+          if [ ! -s "${ARCHIVE_PATH}" ]; then
+            echo "Downloaded backup archive is missing or empty." >&2
+            exit 1
+          fi
+
+          echo "ARCHIVE_PATH=${ARCHIVE_PATH}" >> "${GITHUB_ENV}"
+
+          echo "Encrypted backup downloaded successfully."
+          echo "Backup key: ${TARGET_KEY}"
+          echo "Archive size: $(du -h "${ARCHIVE_PATH}" | cut -f1)"
+
+      # --------------------------------------------------
+      # DECRYPT AND RESTORE INTO ISOLATED NEON BRANCH
+      # --------------------------------------------------
       - name: Decrypt and verify restore against isolated test Neon branch (pikko-restore-test)
         env:
           VERIFY_RESTORE_DATABASE_URL: ${{ secrets.VERIFY_RESTORE_DATABASE_URL }}
@@ -120,11 +217,24 @@ jobs:
           PIKKO_BACKUP_ENCRYPTION_PASSPHRASE: ${{ secrets.PIKKO_BACKUP_ENCRYPTION_PASSPHRASE }}
         run: |
           set -euo pipefail
+
+          # Confirm PostgreSQL 18 is selected
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
+
+          echo "Restore tool versions:"
+          pg_restore --version
+          psql --version
+
+          # Run the existing project restore verification script
           node scripts/verify-backup-restore.ts --file "${ARCHIVE_PATH}"
 
+      # --------------------------------------------------
+      # CLEANUP
+      # --------------------------------------------------
       - name: Clean up temporary downloaded archive
         if: always()
         run: |
           if [ -n "${ARCHIVE_PATH:-}" ] && [ -f "${ARCHIVE_PATH}" ]; then
             rm -f "${ARCHIVE_PATH}"
+            echo "Temporary encrypted archive removed."
           fi
