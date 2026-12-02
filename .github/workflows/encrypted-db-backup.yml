@@ -19,12 +19,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 16 client, GnuPG, and AWS CLI v2
+            - name: Install PostgreSQL 18 client, GnuPG, and AWS CLI
         run: |
           set -euo pipefail
 
           sudo apt-get update
-          sudo apt-get install -y postgresql-client-18 gnupg curl unzip
+          sudo apt-get install -y postgresql-common gnupg curl unzip ca-certificates
+
+          # Add the official PostgreSQL package repository
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
+
+          # Install PostgreSQL 18 client
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+
+          # Install or update AWS CLI v2
           curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
           unzip -q awscliv2.zip
           sudo ./aws/install --update
